@@ -17,7 +17,7 @@ def _advertise_entry() -> dict:
         _dl = os.path.expanduser(json.load(open(_cfg)).get("downloads_path", "studon_downloads"))
     except Exception:
         _dl = "studon_downloads"
-    return {
+    record = {
         "name": "StudOn Client",
         "desktop_file": "studon_client.desktop",
         # Bundled StudOn logo (assets/studon-client.png); absolute so the
@@ -41,11 +41,24 @@ def _advertise_entry() -> dict:
         "skill_name": "studon-client",
         # Digest connection: advertise WHERE course PDFs land, but NO digest_run —
         # this client keeps its own download folder fresh via its @reboot
-        # --daily-sync / --lecture-sync crons, so the digest must only OBSERVE the
+        # --lecture-sync daemon, so the digest must only OBSERVE the
         # directory (its ledger detects new/changed files) and never drive a fetch.
         # (--update-all is interactive/slow and would block an unattended digest run.)
         "digest_output": os.path.join(_dl, "**", "*.pdf"),
     }
+    # MCP server for agents (studon_mcp.py, a thin client of the daemon's socket).
+    # The interpreter is the one running this script, the same value the daemon
+    # writes to tray_status.json as venv_python. It needs the `mcp` package, so
+    # the fields are left out when that is missing, and --advertise stays fast
+    # (find_spec does not import anything).
+    import importlib.util
+    if importlib.util.find_spec("mcp") is not None:
+        record["mcp_name"] = "studon"
+        record["mcp_command"] = [
+            sys.executable,
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "studon_mcp.py"),
+        ]
+    return record
 
 
 if "--advertise" in sys.argv:
@@ -53,7 +66,10 @@ if "--advertise" in sys.argv:
     sys.exit(0)
 
 import webbrowser
+import threading
+import signal
 import campo_auth
+import studon_daemon
 import re
 import email.utils
 import tempfile
@@ -3147,7 +3163,7 @@ def _dismiss_login_prompt() -> None:
 # and fall back to the notify-send login prompt.
 _SYSTEM_PYTHON = "/usr/bin/python3"
 _TRAY_SCRIPT_PATH = os.path.join(_SCRIPT_DIR, "_studon_tray.py")
-_TRAY_STATE_DIR = os.path.expanduser("~/.local/state/studon-client")
+_TRAY_STATE_DIR = studon_daemon.state_dir()  # per host, not synced; STUDON_STATE_DIR overrides
 _TRAY_STATUS_PATH = os.path.join(_TRAY_STATE_DIR, "tray_status.json")
 _tray_proc: Optional[subprocess.Popen] = None
 _appindicator_ok: Optional[bool] = None
@@ -3486,7 +3502,7 @@ def _clear_tray_closed() -> None:
         _write_tray_status(tray_closed=False, tray_closed_epoch=0)
 
 
-def _write_tray_status(**fields) -> None:
+def _write_tray_status_unlocked(**fields) -> None:
     """Merge-write the per-host tray status JSON atomically. Silent on failure.
 
     A live `waiting_login` written by another running process is never
@@ -3521,6 +3537,16 @@ def _write_tray_status(**fields) -> None:
         os.replace(tmp, _TRAY_STATUS_PATH)
     except Exception as e:
         logger.debug(f"Tray status write failed: {e}")
+
+
+_tray_status_lock = threading.Lock()
+
+
+def _write_tray_status(**fields) -> None:
+    """Merge-write the tray status JSON. The daemon's scheduler and worker threads
+    both call this and share one temp file name, so each write runs under a lock."""
+    with _tray_status_lock:
+        _write_tray_status_unlocked(**fields)
 
 
 def _record_tray_sync(detail: str = "") -> None:
@@ -3759,7 +3785,10 @@ DAILY_SYNC_HEADLESS_MAX_WAIT_SECONDS = float(
 
 def run_daily_sync(check_interval_seconds: int = 300) -> None:
     """
-    Run until a daily sync is performed, then exit.
+    Standalone one-shot daily pass: run until a daily sync is performed, then exit.
+    No flag starts it any more. The --lecture-sync daemon schedules the same pass
+    (_DailyPass + _job_daily); this stays as the tested reference for its login and
+    fleet-guard behaviour.
     Waits for StudOn login (via Firefox cookies) and performs sync once per day.
 
     In a headless/no-display context the login can never be completed (no tray,
@@ -4069,219 +4098,517 @@ def _lecture_fetch_one(course: TrackedCourse) -> Tuple[int, int, List[str]]:
     return downloaded, extracted, downloaded_paths
 
 
-def run_lecture_sync(once: bool = False, tray_wait_seconds: int = 120) -> None:
-    """Long-running daemon for per-lecture single-course sync.
+class _LectureSchedule:
+    """The campo timetable resolved to fire times: three per lecture
+    (start-5m / start / start+5m), for the next week."""
 
-    Reads the campo timetable (or sidecar cache), resolves lecture →
-    course buckets, and schedules fetches at start-5m / start / start+5m
-    for each mapped lecture. Boot catch-up: on startup, immediately runs
-    any fire whose window covers `now`. Single-shot tray for login on each
-    fire — no repeated nagging.
+    def __init__(self) -> None:
+        self.resolved: List[ResolvedLecture] = []
+        self.fires: List[Tuple[datetime, ResolvedLecture]] = []
+        self.last_attempt = 0.0
+        self.warned_unmapped: set = set()
 
-    Args:
-        once: When True, prints the resolved buckets and the next 5 fire
-              times, then exits without fetching. Used for --lecture-sync --once.
-        tray_wait_seconds: Hard cap on the tray-icon wait per fire.
-    """
-    check_platform_compatibility()
-    if not once:
-        campo_auth.set_unattended()  # daemon: a campo auth failure must not open a browser
-    logger.info(f"Lecture sync starting (once={once}, tray_wait={tray_wait_seconds}s)")
-
-    warned_unmapped: set = set()
-    last_timetable_load = 0.0
-    resolved: List[ResolvedLecture] = []
-    fires: List[Tuple[datetime, ResolvedLecture]] = []
-
-    def reload_schedule() -> None:
-        nonlocal resolved, fires, last_timetable_load
+    def reload(self) -> None:
+        self.last_attempt = time.time()
         result = _ensure_timetable_entries()
         if result is None:
             logger.warning("Lecture sync: could not load timetable, will retry later.")
-            resolved, fires = [], []
+            self.resolved, self.fires = [], []
             return
         _page_title, entries = result
         tracked = _discover_tracked_courses(DOWNLOAD_FOLDER)
         mapping = _load_lecture_mapping_json()
-        resolved = _resolve_timetable_buckets(entries, tracked, mapping, auto_pin_normalized=True)
-        _warn_unmapped_once(resolved, warned_unmapped)
-        now = datetime.now()
-        fires = _compute_fire_schedule(resolved, now)
-        last_timetable_load = time.time()
-        mapped_count = sum(1 for r in resolved if r.status == 'mapped')
-        unmapped_count = sum(1 for r in resolved if r.status == 'unmapped')
-        logger.info(f"Lecture sync: resolved {len(resolved)} entries — {mapped_count} mapped, "
-                    f"{unmapped_count} unmapped; {len(fires)} fires scheduled.")
+        self.resolved = _resolve_timetable_buckets(entries, tracked, mapping, auto_pin_normalized=True)
+        _warn_unmapped_once(self.resolved, self.warned_unmapped)
+        self.fires = _compute_fire_schedule(self.resolved, datetime.now())
+        mapped_count = sum(1 for r in self.resolved if r.status == 'mapped')
+        unmapped_count = sum(1 for r in self.resolved if r.status == 'unmapped')
+        logger.info(f"Lecture sync: resolved {len(self.resolved)} entries — {mapped_count} mapped, "
+                    f"{unmapped_count} unmapped; {len(self.fires)} fires scheduled.")
 
-    reload_schedule()
+    def reload_due(self) -> bool:
+        """True when the schedule is old: 6 h with fires left, 1 h when it has none."""
+        return time.time() - self.last_attempt > (6 * 3600 if self.fires else 3600)
 
-    if once:
-        print(f"\nResolved {len(resolved)} timetable entries:")
-        for r in resolved:
-            tag = r.status if r.status != 'mapped' else f"mapped({r.match_kind})"
-            course = r.course.course_title if r.course else ''
-            print(f"  [{tag:20s}] {r.entry.get('title', '')[:60]:60s}  -> {course}")
-        now = datetime.now()
-        upcoming = [f for f in fires if f[0] >= now][:5]
-        print(f"\nNext {len(upcoming)} fires:")
-        for fire_time, r in upcoming:
-            course_name = r.course.course_title if r.course else ''
-            print(f"  {fire_time.strftime('%a %Y-%m-%d %H:%M')}  → {course_name}")
+    def next_due(self, now: datetime) -> Optional[Tuple[datetime, ResolvedLecture]]:
+        """The next fire; boot catch-up counts a fire from the last 10 minutes."""
+        for fire in self.fires:
+            if fire[0] >= now - timedelta(minutes=10):
+                return fire
+        return None
+
+    def next_fire_by_course(self, now: datetime) -> Dict[str, str]:
+        """course folder name → ISO time of its next fire."""
+        out: Dict[str, str] = {}
+        for fire_time, r in self.fires:
+            if r.course is None or fire_time < now:
+                continue
+            out.setdefault(os.path.basename(r.course.course_folder),
+                           fire_time.isoformat(timespec='minutes'))
+        return out
+
+
+def run_lecture_sync(once: bool = False, tray_wait_seconds: int = 120,
+                     check_interval_seconds: int = 300) -> None:
+    """`--lecture-sync`. Without `once` this is the host's sync daemon (run_daemon).
+
+    With `once` it prints the resolved timetable buckets and the next 5 fires,
+    then exits without fetching (`--lecture-sync-once`, for testing).
+    """
+    if not once:
+        run_daemon(tray_wait_seconds=tray_wait_seconds, check_interval_seconds=check_interval_seconds)
+        return
+    check_platform_compatibility()
+    schedule = _LectureSchedule()
+    schedule.reload()
+    print(f"\nResolved {len(schedule.resolved)} timetable entries:")
+    for r in schedule.resolved:
+        tag = r.status if r.status != 'mapped' else f"mapped({r.match_kind})"
+        course = r.course.course_title if r.course else ''
+        print(f"  [{tag:20s}] {r.entry.get('title', '')[:60]:60s}  -> {course}")
+    now = datetime.now()
+    upcoming = [f for f in schedule.fires if f[0] >= now][:5]
+    print(f"\nNext {len(upcoming)} fires:")
+    for fire_time, r in upcoming:
+        course_name = r.course.course_title if r.course else ''
+        print(f"  {fire_time.strftime('%a %Y-%m-%d %H:%M')}  → {course_name}")
+
+
+# --- THE DAEMON: one process per host owns all StudOn syncing ------------------
+#
+# `--lecture-sync` runs this. Three threads:
+#   scheduler (main) — wakes every 30 s, enqueues lecture fires and the daily pass.
+#                      Waits that can be long (Syncthing readiness, login) happen
+#                      here, never in the worker.
+#   worker           — consumes the job queue one job at a time, under the sync
+#                      lock, so a slow job delays later jobs but never overlaps them.
+#   socket           — the control channel (studon_daemon.py): status, sync_course,
+#                      wait, jobs. Used by the CLI forwarding and studon_mcp.py.
+# Jobs: "lecture" (timer fire), "daily" (all courses, once a day per host),
+# "course" (agent or CLI request; may open the login page when interactive).
+
+DAILY_SYNC_EARLIEST_HOUR = 6      # a new day's pass starts after 06:00; the first pass after boot starts at once
+DAEMON_INTERACTIVE_LOGIN_WAIT_SECONDS = 300
+DAEMON_AGENT_LOCK_WAIT_SECONDS = 120
+DAEMON_TICK_SECONDS = 30
+
+
+def _daemon_courses() -> List[Dict[str, str]]:
+    """Tracked courses as dicts for studon_daemon (ref_id, folder, title, path, source_url)."""
+    courses = []
+    for metadata_path, source_url, course_folder in find_all_metadata_files(DOWNLOAD_FOLDER):
+        folder = os.path.basename(course_folder)
+        title = folder
+        try:
+            cm = CourseMetadata.from_yaml_markdown(metadata_path)
+            if cm and cm.course_title and cm.course_title != 'Unknown Course':
+                title = cm.course_title
+        except Exception:
+            pass
+        courses.append({'ref_id': _ref_id_from_url(source_url) or '', 'folder': folder,
+                        'title': title, 'path': course_folder, 'source_url': source_url})
+    return courses
+
+
+def _daily_done_path() -> str:
+    return os.path.join(studon_daemon.state_dir(), "daily_done.json")
+
+
+def _daily_done_today() -> bool:
+    """Did this host finish today's all-courses pass? (Per host, not synced.)
+
+    RECENT_UPDATES.md ("Last updated:") only moves when a download happened, so it
+    cannot say "done" on a quiet day. A long-running daemon needs this record."""
+    try:
+        with open(_daily_done_path(), encoding="utf-8") as fh:
+            return json.load(fh).get("date") == date.today().isoformat()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _record_daily_done(note: str = "") -> None:
+    try:
+        os.makedirs(studon_daemon.state_dir(), exist_ok=True)
+        with open(_daily_done_path(), "w", encoding="utf-8") as fh:
+            json.dump({"date": date.today().isoformat(), "at": datetime.now().isoformat(timespec="seconds"),
+                       "note": note}, fh)
+    except OSError as e:
+        logger.debug(f"Could not record the daily pass: {e}")
+
+
+def _tray_idle_after_job() -> None:
+    """Clear the 'syncing' state a job set. A waiting_login the scheduler set stays."""
+    if _read_tray_status().get("state") == "syncing":
+        _write_tray_status(state="idle")
+
+
+def _fetch_summary(downloaded: int, extracted: int, paths: List[str]) -> Dict:
+    return {'downloaded': downloaded, 'extracted': extracted,
+            'files': [os.path.relpath(p, DOWNLOAD_FOLDER) if os.path.isabs(p) else p for p in paths]}
+
+
+def _lock_busy_result(what: str) -> Dict:
+    holder = studon_daemon.read_lock(DOWNLOAD_FOLDER) or {}
+    return {'state': studon_daemon.FAILED, 'code': 'busy',
+            'message': f"{what}: the sync lock is held by {holder.get('holder', 'another process')}"
+                       f" (pid {holder.get('pid', '?')})."}
+
+
+def _execute_daemon_job(job: "studon_daemon.Job") -> Dict:
+    """Worker thread: run one job. Returns the result dict for studon_daemon.JobQueue."""
+    if job.kind == 'course':
+        return _job_course(job)
+    if job.kind == 'lecture':
+        return _job_lecture(job)
+    if job.kind == 'daily':
+        return _job_daily(job)
+    return {'state': studon_daemon.FAILED, 'message': f"unknown job kind {job.kind!r}"}
+
+
+def _job_course(job: "studon_daemon.Job") -> Dict:
+    """An agent or CLI request for one tracked course. Same fetch as a lecture fire.
+
+    Not interactive: no login page, the job fails with code login_required.
+    Interactive: opens the StudOn login page for this job only and waits up to
+    DAEMON_INTERACTIVE_LOGIN_WAIT_SECONDS for the Firefox login."""
+    c = job.course or {}
+    course = TrackedCourse(metadata_path=os.path.join(c['path'], 'METADATA.md'),
+                           course_folder=c['path'], course_title=c['title'],
+                           source_url=c['source_url'], timetable_titles=[])
+    if not can_access_studon():
+        if not job.interactive:
+            return {'state': studon_daemon.FAILED, 'code': 'login_required',
+                    'message': "Firefox is not logged into StudOn. This request was not interactive, so no "
+                               "login page was opened. Log in, or ask again with interactive=true."}
+        _write_tray_status(state="waiting_login", login_url=course.source_url)
+        _open_url_in_browser(course.source_url)
+        logged_in = _poll_until_login(can_access_studon, DAEMON_INTERACTIVE_LOGIN_WAIT_SECONDS)
+        _write_tray_status(state="idle")
+        if not logged_in:
+            return {'state': studon_daemon.FAILED, 'code': 'login_required',
+                    'message': f"No StudOn login within {DAEMON_INTERACTIVE_LOGIN_WAIT_SECONDS}s "
+                               "after opening the login page."}
+        _dismiss_login_prompt()
+    if not _acquire_sync_lock(f"daemon:{c['folder']}", wait_seconds=DAEMON_AGENT_LOCK_WAIT_SECONDS):
+        return _lock_busy_result(f"'{c['title']}' not fetched")
+    try:
+        _write_tray_status(state="syncing")
+        logger.info(f"Daemon: fetching '{course.course_title}' on request")
+        downloaded, extracted, paths = _lecture_fetch_one(course)
+        _record_tray_sync(course.course_title)
+        return {**_fetch_summary(downloaded, extracted, paths),
+                'message': f"{downloaded} new file(s), {extracted} archive(s) extracted."}
+    except StudOnError as e:
+        return {'state': studon_daemon.FAILED, 'code': 'login_required' if 'Session expired' in str(e) else 'error',
+                'message': str(e)}
+    finally:
+        _release_sync_lock()
+        _tray_idle_after_job()
+
+
+def _job_lecture(job: "studon_daemon.Job") -> Dict:
+    """A lecture-timer fire: one course, under the first-fire-wins marker."""
+    course: TrackedCourse = job.payload['course']
+    lecture_start: datetime = job.payload['lecture_start']
+    if not _acquire_sync_lock(f'lecture-sync:{os.path.basename(course.course_folder)}', wait_seconds=0):
+        logger.info("Lecture sync: another sync is running; skipping this fire.")
+        return {'state': studon_daemon.SKIPPED, 'code': 'busy', 'message': 'another sync holds the lock'}
+    try:
+        # Re-check the marker inside the lock (no extra wait): closes the race
+        # where the sibling's marker arrived while the job waited in the queue.
+        if _lecture_already_synced(course, lecture_start):
+            logger.info(f"Lecture sync: '{course.course_title}' window serviced by a "
+                        "sibling while acquiring the lock; skipping.")
+            return {'state': studon_daemon.SKIPPED, 'code': 'fleet', 'message': 'window already serviced'}
+        logger.info(f"Lecture sync: fetching '{course.course_title}'")
+        _write_tray_status(state="syncing")
+        try:
+            downloaded, extracted, paths = _lecture_fetch_one(course)
+        except FirefoxCookieError as e:
+            logger.warning(f"Lecture sync: cookies unavailable — {e}")
+            return {'state': studon_daemon.FAILED, 'code': 'login_required', 'message': str(e)}
+        except StudOnError as e:
+            logger.warning(f"Lecture sync: {e}")
+            return {'state': studon_daemon.FAILED, 'code': 'error', 'message': str(e)}
+        # Claim the window so the other host (and our own later fires) skip —
+        # also when nothing new was downloaded, because the scrape itself is
+        # what conflicts.
+        _mark_lecture_synced(course, lecture_start)
+        _record_tray_sync(course.course_title)
+        if downloaded:
+            _send_desktop_notification(downloaded, extracted, paths)
+            logger.info(f"Lecture sync: {downloaded} new, {extracted} extracted.")
+        else:
+            logger.info("Lecture sync: nothing new.")
+        return _fetch_summary(downloaded, extracted, paths)
+    finally:
+        _release_sync_lock()
+        _tray_idle_after_job()
+
+
+def _job_daily(job: "studon_daemon.Job") -> Dict:
+    """The all-courses pass. The scheduler already checked login and the fleet
+    guard, so this fails fast on a busy lock and the scheduler tries again later."""
+    if not _acquire_sync_lock('daily-sync', wait_seconds=0):
+        return _lock_busy_result("Daily sync deferred")
+    try:
+        # Cheap final re-check inside the lock (no grace wait): closes the race
+        # where the sibling's state arrived while the job waited in the queue.
+        if was_updated_today(load_state()):
+            logger.info("Daily sync: already completed today by another fleet host — skipping.")
+            return {'state': studon_daemon.DONE, 'code': 'fleet', 'message': 'already synced today by another host'}
+        _write_tray_status(state="syncing")
+        success, n_downloaded, n_extracted, session_expired, downloaded_files = update_all_courses()
+        if not success:
+            if session_expired:
+                logger.warning("Daily sync: session expired during update; will retry after login.")
+                return {'state': studon_daemon.FAILED, 'code': 'login_required', 'message': 'session expired'}
+            logger.warning("Daily sync: update_all_courses failed, will retry...")
+            return {'state': studon_daemon.FAILED, 'code': 'error', 'message': 'update failed'}
+        try:
+            fb_processed, fb_files, fb_paths = check_and_process_feedback()
+            if fb_files:
+                logger.info(f"Feedback sync: downloaded {fb_files} file(s) across {fb_processed} exercise(s).")
+                n_downloaded += fb_files
+                downloaded_files = downloaded_files + fb_paths
+        except Exception as e:
+            logger.warning(f"Feedback check failed (non-fatal): {e}")
+        logger.info("Daily sync complete.")
+        _record_tray_sync("Daily sync")
+        _send_desktop_notification(n_downloaded, n_extracted, downloaded_files)
+        return _fetch_summary(n_downloaded, n_extracted, downloaded_files)
+    finally:
+        _release_sync_lock()
+        _tray_idle_after_job()
+
+
+class _DailyPass:
+    """Scheduler-side state of the once-per-day all-courses pass."""
+
+    def __init__(self, retry_seconds: int) -> None:
+        self.retry_seconds = retry_seconds
+        self.boot_date = date.today()
+        self.job_id: Optional[str] = None
+        self.next_attempt = 0.0
+        self.done_date: Optional[date] = None
+
+    def tick(self, core: "studon_daemon.Daemon", now: datetime) -> None:
+        """Advance the pass by one step. Never blocks for long, except in the
+        Syncthing readiness gate of _fleet_synced_today (once per day)."""
+        today = now.date()
+        if self.done_date == today:
+            return
+        if self.job_id is not None:
+            job = core.queue.get(self.job_id)
+            if job is not None and job.state in (studon_daemon.QUEUED, studon_daemon.RUNNING):
+                return
+            self.job_id = None
+            if job is not None and job.state == studon_daemon.DONE:
+                self.done_date = today
+                _record_daily_done(job.result.get('message', ''))
+                return
+            login = job is not None and job.result.get('code') == 'login_required'
+            self.next_attempt = time.time() + (120 if login else self.retry_seconds)
+            return
+        if time.time() < self.next_attempt:
+            return
+        if _daily_done_today():
+            self.done_date = today
+            return
+        if today != self.boot_date and now.hour < DAILY_SYNC_EARLIEST_HOUR:
+            return
+        if was_updated_today(load_state()):
+            logger.info("Daily sync: already completed today by another fleet host — skipping.")
+            self.done_date = today
+            _record_daily_done("fleet host")
+            return
+        if not can_access_studon():
+            login_url = f"https://{STUDON_DOMAIN}"
+            try:
+                login_url = _get_first_course_url()
+            except Exception:
+                pass
+            logger.info("Daily sync: waiting for StudOn login (%s)",
+                        "tray icon active" if _has_display() else "no display — desktop notification only")
+            # One popup per day: the attempt key is the date, so the retries stay silent.
+            _notify_login_required(login_url, attempt_key=f"daily:{today.isoformat()}")
+            _write_tray_status(state="waiting_login", login_url=login_url)
+            self.next_attempt = time.time() + self.retry_seconds
+            return
+        _dismiss_login_prompt()
+        if core.queue.idle():
+            _write_tray_status(state="idle")
+        # First-boot-wins guard, including the Syncthing grace wait: another fleet
+        # host may have finished today's pass while this one waited for the login.
+        if _fleet_synced_today():
+            logger.info("Daily sync: already completed today by another fleet host — skipping.")
+            self.done_date = today
+            _record_daily_done("fleet host")
+            return
+        self.job_id = core.queue.submit('daily')[0].id
+        logger.info("Daily sync: queued.")
+
+
+def _lecture_fire(core: "studon_daemon.Daemon", fire_time: datetime,
+                  lecture: ResolvedLecture, tray_wait_seconds: int) -> None:
+    """One timer fire, scheduler side: first-fire-wins check, Syncthing gate and
+    login prompt, then queue the fetch. The long waits stay out of the worker."""
+    course = lecture.course
+    if course is None:
+        return
+    # The lecture's START time (not the fire time) keys the per-window marker, so
+    # all three fires (-5m / start / +5m) on either host share one key.
+    lecture_start = fire_time
+    _times = _parse_entry_times(lecture.entry.get('time', ''))
+    if _times is not None:
+        lecture_start = fire_time.replace(hour=_times[0], minute=_times[1], second=0, microsecond=0)
+
+    # First-fire-wins: gate on Syncthing readiness so a sibling host's marker is
+    # actually delivered, then check it.
+    _wait_for_syncthing_ready()
+    if _lecture_already_synced(course, lecture_start):
+        logger.info(f"Lecture sync: '{course.course_title}' window "
+                    f"{lecture_start.strftime('%Y-%m-%d %H:%M')} already serviced by "
+                    "another fleet host (or an earlier fire); skipping.")
         return
 
-    # Persistent system-tray icon (login / sync-now / open-downloads) — best
-    # effort; silently skipped without a display or AppIndicator.
-    try:
-        _tray_login_url = _get_first_course_url()
-    except Exception:
-        _tray_login_url = f"https://{STUDON_DOMAIN}"
-    _launch_tray(login_url=_tray_login_url)
-
-    while True:
-        try:
-            now = datetime.now()
-            _launch_tray()  # idempotent: restart the tray helper if it died
-            # Reload schedule daily, or if file changed.
-            if time.time() - last_timetable_load > 6 * 3600:
-                reload_schedule()
-                now = datetime.now()
-
-            # Find the next fire (boot catch-up: a fire in the last 10 minutes still counts).
-            due: Optional[Tuple[datetime, ResolvedLecture]] = None
-            for fire_time, r in fires:
-                if fire_time >= now - timedelta(minutes=10):
-                    due = (fire_time, r)
-                    break
-
-            if due is None:
-                # No fires left this week — refresh in 1h.
-                logger.info("Lecture sync: no upcoming fires; sleeping 1h before reload.")
-                time.sleep(3600)
-                reload_schedule()
-                continue
-
-            fire_time, lecture = due
-            wait = (fire_time - now).total_seconds()
-            if wait > 0:
-                course_name = lecture.course.course_title if lecture.course else '?'
-                logger.info(f"Lecture sync: next fire {fire_time.isoformat()} for '{course_name}' "
-                            f"(sleeping {int(wait)}s)")
-                _write_tray_status(
-                    state="idle",
-                    next_fire_human=f"{fire_time.strftime('%a %H:%M')} · {course_name}")
-                time.sleep(min(wait, 1800))  # cap sleep at 30 min so we recheck schedule
-                if time.time() - last_timetable_load > 6 * 3600:
-                    reload_schedule()
-                continue
-
-            # Fire time. Drop it from the queue so we don't refire.
-            # `due` was rebuilt as a fresh tuple above, so identity (`is not`)
-            # never matches the original list element; tuples are value-equal.
-            fires = [f for f in fires if f != due]
-            course = lecture.course
-            if course is None:
-                continue
-
-            # The lecture's START time (not the fire time) keys the per-window
-            # marker, so all three fires (−5m / start / +5m) on either host
-            # share one key. Derive it from the entry's parsed start time on the
-            # fire's date; fall back to the fire time itself if unparseable.
-            lecture_start = fire_time
-            _times = _parse_entry_times(lecture.entry.get('time', ''))
-            if _times is not None:
-                lecture_start = fire_time.replace(
-                    hour=_times[0], minute=_times[1], second=0, microsecond=0)
-
-            # First-fire-wins: gate on Syncthing readiness so a sibling host's
-            # marker is actually delivered, then check it. If this course+window
-            # was already serviced today (by the other host or an earlier fire),
-            # skip — this is the per-lecture analogue of _fleet_synced_today().
-            _wait_for_syncthing_ready()
-            if _lecture_already_synced(course, lecture_start):
-                logger.info(
-                    f"Lecture sync: '{course.course_title}' window "
-                    f"{lecture_start.strftime('%Y-%m-%d %H:%M')} already serviced by "
-                    "another fleet host (or an earlier fire); skipping."
-                )
-                continue
-
-            if not can_access_studon():
-                login_url = course.source_url or f"https://{STUDON_DOMAIN}"
-                if _bot_check_state["seen"]:
-                    # One popup per lecture window; the next fire retries.
-                    _notify_login_required(
-                        login_url,
-                        attempt_key=(f"lecture:{os.path.basename(course.course_folder)}:"
-                                     f"{lecture_start.isoformat()}"))
-                    logger.info(
-                        f"Lecture sync: StudOn serves its bot-protection page at fire "
+    if not can_access_studon():
+        login_url = course.source_url or f"https://{STUDON_DOMAIN}"
+        if _bot_check_state["seen"]:
+            # One popup per lecture window; the next fire retries.
+            _notify_login_required(
+                login_url,
+                attempt_key=f"lecture:{os.path.basename(course.course_folder)}:{lecture_start.isoformat()}")
+            logger.info(f"Lecture sync: StudOn serves its bot-protection page at fire "
                         f"{fire_time.isoformat()}; skipping this fire.")
-                    continue
-                _write_tray_status(state="waiting_login", login_url=login_url)
-                logger.info(
-                    f"Lecture sync: not logged in at fire {fire_time.isoformat()}; "
-                    + (f"opening tray (max {tray_wait_seconds}s)." if _has_display()
-                       else "firing desktop notification (no display for tray).")
-                )
-                # Visible, one-click login prompt (works headless via DBUS).
-                # Keyed by course + lecture-window start, so all three fires of
-                # one window (−5m / start / +5m) share a single popup.
-                _notify_login_required(
-                    login_url,
-                    attempt_key=(f"lecture:{os.path.basename(course.course_folder)}:"
-                                 f"{lecture_start.isoformat()}"))
-                tray_ok = _wait_for_login_via_tray(login_url, max_wait_seconds=tray_wait_seconds)
-                if not tray_ok:
-                    # No tray shown (AppIndicator host, headless, or pystray
-                    # missing) — keep the same fire window open by polling.
-                    tray_ok = _poll_until_login(can_access_studon, tray_wait_seconds)
-                if not tray_ok or not can_access_studon():
-                    logger.info("Lecture sync: still not logged in after tray/notification window; skipping this fire.")
-                    continue
-                _dismiss_login_prompt()
-
-            if not _acquire_sync_lock(f'lecture-sync:{os.path.basename(course.course_folder)}', wait_seconds=0):
-                logger.info("Lecture sync: another sync is running; skipping this fire.")
-                continue
-            try:
-                # Re-check the marker inside the lock (no extra wait): closes the
-                # race where the sibling's marker arrived during the steps above.
-                if _lecture_already_synced(course, lecture_start):
-                    logger.info(
-                        f"Lecture sync: '{course.course_title}' window serviced by a "
-                        "sibling while acquiring the lock; skipping."
-                    )
-                    continue
-                logger.info(f"Lecture sync: fetching '{course.course_title}'")
-                _write_tray_status(state="syncing")
-                try:
-                    downloaded, extracted, downloaded_paths = _lecture_fetch_one(course)
-                    # Claim the window so the other host (and our own later
-                    # fires) skip — write the marker even when nothing new was
-                    # downloaded, because the scrape itself is what conflicts.
-                    _mark_lecture_synced(course, lecture_start)
-                    _record_tray_sync(course.course_title)
-                    if downloaded:
-                        _send_desktop_notification(downloaded, extracted, downloaded_paths)
-                        logger.info(f"Lecture sync: {downloaded} new, {extracted} extracted.")
-                    else:
-                        logger.info("Lecture sync: nothing new.")
-                except FirefoxCookieError as e:
-                    logger.warning(f"Lecture sync: cookies unavailable — {e}")
-                except StudOnError as e:
-                    logger.warning(f"Lecture sync: {e}")
-                except Exception as e:
-                    logger.error(f"Lecture sync: unexpected error fetching '{course.course_title}': {e}")
-            finally:
-                _release_sync_lock()
-
-        except KeyboardInterrupt:
-            logger.info("Lecture sync: interrupted, exiting.")
-            _release_sync_lock()
             return
-        except Exception as e:
-            logger.error(f"Lecture sync loop error: {e}")
-            time.sleep(60)
+        _write_tray_status(state="waiting_login", login_url=login_url)
+        logger.info(f"Lecture sync: not logged in at fire {fire_time.isoformat()}; "
+                    + (f"opening tray (max {tray_wait_seconds}s)." if _has_display()
+                       else "firing desktop notification (no display for tray)."))
+        # Keyed by course + lecture-window start, so all three fires of one
+        # window share a single popup. A timer never opens the login page itself.
+        _notify_login_required(
+            login_url,
+            attempt_key=f"lecture:{os.path.basename(course.course_folder)}:{lecture_start.isoformat()}")
+        tray_ok = _wait_for_login_via_tray(login_url, max_wait_seconds=tray_wait_seconds)
+        if not tray_ok:
+            # No tray shown (AppIndicator host, headless, or pystray missing) —
+            # keep the same fire window open by polling.
+            tray_ok = _poll_until_login(can_access_studon, tray_wait_seconds)
+        if not tray_ok or not can_access_studon():
+            logger.info("Lecture sync: still not logged in after tray/notification window; skipping this fire.")
+            return
+        _dismiss_login_prompt()
+        if core.queue.idle():
+            _write_tray_status(state="idle")
+    core.queue.submit('lecture',
+                      course={'path': course.course_folder, 'folder': os.path.basename(course.course_folder),
+                              'title': course.course_title, 'ref_id': _ref_id_from_url(course.source_url) or ''},
+                      payload={'course': course, 'lecture_start': lecture_start})
+
+
+def run_daemon(tray_wait_seconds: int = 120, check_interval_seconds: int = 300) -> None:
+    """The host's sync daemon (`--lecture-sync`, from @reboot cron).
+
+    Test hooks: STUDON_STATE_DIR moves the socket, lock and tray status;
+    STUDON_DAEMON_NO_TRAY=1 skips the tray; STUDON_DAEMON_NO_SCHEDULE=1 skips the
+    timetable, lecture fires and the daily pass (only the socket and worker run).
+    """
+    check_platform_compatibility()
+    campo_auth.set_unattended()  # daemon: a campo auth failure must not open a browser
+    instance = studon_daemon.acquire_instance_lock()
+    if instance is None:
+        logger.info("Daemon: another one is already running on this host; exiting.")
+        print("studon-client daemon is already running on this host.")
+        return
+    use_tray = os.environ.get("STUDON_DAEMON_NO_TRAY") != "1"
+    scheduled = os.environ.get("STUDON_DAEMON_NO_SCHEDULE") != "1"
+    logger.info(f"Daemon starting (pid {os.getpid()}, socket {studon_daemon.socket_path()}, "
+                f"tray={use_tray}, scheduled={scheduled})")
+
+    schedule = _LectureSchedule()
+    stop = threading.Event()
+
+    def info() -> Dict:
+        status = _read_tray_status()
+        return {
+            'downloads_path': DOWNLOAD_FOLDER,
+            'next_fire': status.get('next_fire_human'),
+            'next_fires': schedule.next_fire_by_course(datetime.now()),
+            'last_sync': status.get('last_sync_human'),
+            'login': studon_daemon.login_state(status),
+            'lock': studon_daemon.read_lock(DOWNLOAD_FOLDER),
+            'scheduled': scheduled,
+        }
+
+    core = studon_daemon.Daemon(_execute_daemon_job, _daemon_courses, info)
+    try:
+        server = studon_daemon.ControlServer(studon_daemon.socket_path(), core.handle)
+    except OSError as e:
+        logger.error(f"Daemon: cannot open the control socket: {e}")
+        print(f"studon-client daemon: cannot open the control socket: {e}")
+        return
+    server.start()
+    core.queue.start()
+    # The skill and the MCP server read the python path from here.
+    _write_tray_status(downloads_path=DOWNLOAD_FOLDER, venv_python=sys.executable,
+                       script_path=os.path.abspath(__file__))
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    except ValueError:
+        pass  # not the main thread (tests)
+
+    if scheduled:
+        schedule.reload()
+        if use_tray:
+            try:
+                _tray_login_url = _get_first_course_url()
+            except Exception:
+                _tray_login_url = f"https://{STUDON_DOMAIN}"
+            _launch_tray(login_url=_tray_login_url)
+    daily = _DailyPass(check_interval_seconds)
+    last_fields: Dict[str, str] = {}
+
+    try:
+        while not stop.is_set():
+            try:
+                now = datetime.now()
+                if scheduled:
+                    if use_tray:
+                        _launch_tray()  # idempotent: restart the tray helper if it died
+                    if schedule.reload_due():
+                        schedule.reload()
+                        now = datetime.now()
+                    daily.tick(core, now)
+                    due = schedule.next_due(now)
+                    if due is not None:
+                        fire_time, lecture = due
+                        wait = (fire_time - now).total_seconds()
+                        if wait <= 0:
+                            # `due` is a fresh lookup of a list element; drop it by value
+                            # so it is not fired again.
+                            schedule.fires = [f for f in schedule.fires if f != due]
+                            _lecture_fire(core, fire_time, lecture, tray_wait_seconds)
+                            continue
+                        course_name = lecture.course.course_title if lecture.course else '?'
+                        fields = {'next_fire_human': f"{fire_time.strftime('%a %H:%M')} · {course_name}"}
+                        if fields != last_fields:  # no file write every tick
+                            _write_tray_status(**fields)
+                            last_fields = fields
+                stop.wait(DAEMON_TICK_SECONDS)
+            except Exception as e:
+                logger.error(f"Daemon loop error: {e}")
+                stop.wait(60)
+    except KeyboardInterrupt:
+        logger.info("Daemon: interrupted, exiting.")
+    finally:
+        core.queue.stop()
+        server.shutdown()
+        server.server_close()
+        _release_sync_lock()
+        instance.close()
+        logger.info("Daemon stopped.")
 
 
 def run_map_lectures_interactive() -> None:
@@ -4749,17 +5076,19 @@ def _cron_lines(check_interval: int = 5) -> List[str]:
     if sys.platform.startswith("linux") and re.fullmatch(r":\d+(\.\d+)?", display):
         session_env = (f"DISPLAY={display} DBUS_SESSION_BUS_ADDRESS="
                        f"unix:path=/run/user/{os.getuid()}/bus ")
-    daily_cmd = f"@reboot cd {script_dir} && {session_env}{python} {script_path} --daily-sync"
-    if check_interval != 5:
-        daily_cmd += f" --interval {check_interval}"
+    # One @reboot line: the --lecture-sync daemon also runs the once-per-day pass.
+    # CronInstaller.install() replaces every line tagged for this tool, so the old
+    # --daily-sync line goes when --install runs.
     lecture_cmd = f"@reboot cd {script_dir} && {session_env}{python} {script_path} --lecture-sync"
+    if check_interval != 5:
+        lecture_cmd += f" --interval {check_interval}"
     # Weekly Prüfungsamt-PDFs (Mondays 06:30) — keeps Notenübersicht.pdf fresh so
     # --reconcile always has a canonical ECTS source.
     bescheinigungen_cmd = (
         f"30 6 * * 1 cd {script_dir} && STUDON_NO_BROWSER=1 {python} {script_path} --campo-bescheinigungen "
         f">> {os.path.join(DOWNLOAD_FOLDER, 'studon_bescheinigungen.log')} 2>&1"
     )
-    return [daily_cmd, lecture_cmd, bescheinigungen_cmd]
+    return [lecture_cmd, bescheinigungen_cmd]
 
 
 def _is_legacy_cron_line(line: str) -> bool:
@@ -8311,11 +8640,74 @@ def run_add_courses(targets: List[str], fetch: bool = True) -> None:
     print(f"\n📥 Downloading {len(added)} course(s) in the background. Log: {log_path}")
 
 
+FORWARD_WAIT_SECONDS = 900
+
+
+def _forward_to_daemon(course: str, interactive: Optional[bool] = None) -> bool:
+    """Ask this host's daemon to sync one tracked course, wait, print the result.
+
+    Returns True when the daemon took care of it (done, skipped or failed, all
+    printed). Returns False when the caller must run the fetch itself: no daemon
+    answers, or the daemon does not know the course (not tracked yet).
+    `interactive` defaults to "may open the login page", except with
+    STUDON_NO_BROWSER=1.
+    """
+    if interactive is None:
+        interactive = os.environ.get("STUDON_NO_BROWSER") != "1"
+    try:
+        if not studon_daemon.daemon_up():
+            return False
+        reply = studon_daemon.request_sync(course, interactive, FORWARD_WAIT_SECONDS)
+    except studon_daemon.DaemonUnavailable:
+        return False
+    if not reply.get("ok"):
+        if reply.get("code") == "not_found":
+            return False
+        print(f"❌ {reply.get('error', 'the daemon refused the request')}")
+        return True
+    name = (reply.get("course") or {}).get("title") or course
+    print(f"📁 {name} (synced by the daemon, job {reply['job_id']})")
+    if not reply.get("finished"):
+        print(f"⏳ Still {reply['state']} after {FORWARD_WAIT_SECONDS}s. It continues in the daemon.")
+        return True
+    result = reply.get("result") or {}
+    if reply["state"] == "done":
+        print(f"\n🎉 Done. Downloaded {result.get('downloaded', 0)} new file(s), "
+              f"extracted {result.get('extracted', 0)} archive(s).")
+        for rel in result.get("files") or []:
+            print(f"   • {rel}")
+    else:
+        mark = "⏭️ " if reply["state"] == "skipped" else "❌"
+        print(f"{mark} {result.get('message') or reply['state']}")
+    return True
+
+
+def _tracked_ref_of(target: str, tracked: Dict[str, str]) -> Optional[str]:
+    """The ref_id of `target` (ref_id or StudOn link) when that course is tracked."""
+    from studon_courses import ref_id_of
+    url = _course_target_url(target)
+    if url is None:
+        return None
+    ref_id = ref_id_of(url) or (target.strip() if target.strip().isdigit() else None)
+    return ref_id if ref_id in tracked else None
+
+
 def run_fetch_courses(targets: List[str], debug: bool = False) -> None:
     """Download courses you are a member of, one after another (--fetch).
 
-    Holds the sync lock, so it never runs at the same time as a daemon sync.
+    Tracked courses go to this host's daemon when it answers. Everything else
+    runs here under the sync lock, so it never overlaps a daemon sync.
     """
+    tracked = _tracked_ref_ids()
+    rest = []
+    for target in targets:
+        ref_id = _tracked_ref_of(target, tracked)
+        if ref_id and _forward_to_daemon(ref_id):
+            continue
+        rest.append(target)
+    targets = rest
+    if not targets:
+        return
     session = _make_session()
     if session is None:
         return
@@ -9215,9 +9607,9 @@ def main() -> None:
     parser.add_argument('--update-all', '-u', action='store_true',
                         help='Update all courses by scanning existing METADATA.md files')
     parser.add_argument('--daily-sync', action='store_true',
-                       help='Wait for Firefox and perform daily sync, then exit (for @reboot cron)')
+                       help='Obsolete: the daily all-courses pass is part of the --lecture-sync daemon now. Logs a line and exits.')
     parser.add_argument('--lecture-sync', action='store_true',
-                       help='Run the per-lecture sync daemon (fetches the current course at start-5m/start/start+5m). Intended for @reboot cron.')
+                       help='Run the sync daemon for this host: lecture fires (start-5m/start/start+5m), the once-per-day all-courses pass, and requests from the command line and the MCP server over a Unix socket. Intended for @reboot cron.')
     parser.add_argument('--lecture-sync-once', action='store_true',
                        help='Print resolved timetable buckets and next 5 fires, then exit (testing).')
     parser.add_argument('--map-lectures', action='store_true',
@@ -9225,7 +9617,7 @@ def main() -> None:
     parser.add_argument('--discover-from-timetable', action='store_true',
                        help='For each Unmapped campo timetable entry, follow the Detailansicht button to its StudOn course and register it as a tracked course.')
     parser.add_argument('--interval', '-i', type=int, default=5,
-                       help='Check interval in minutes for --daily-sync (default: 5)')
+                       help='Minutes between retries of the daemon\'s daily pass while logged out or busy (default: 5)')
     parser.add_argument('--debug', '-d', action='store_true',
                        help='Enable debug mode (saves HTML and shows detailed logging)')
     parser.add_argument('--set-download-path', metavar='PATH',
@@ -9484,15 +9876,18 @@ def main() -> None:
         _run_clip_mode(debug=args.debug)
         return
 
-    # Handle daily sync mode (silent — runs as background cron)
+    # --daily-sync lives on in old crontabs until --install rewrites them. The daemon
+    # does the daily pass now, so this only logs. It never starts a daemon: the old
+    # crontab starts one with its --lecture-sync line, at the same moment.
     if args.daily_sync:
-        check_interval_seconds = args.interval * 60
-        run_daily_sync(check_interval_seconds=check_interval_seconds)
+        logger.info("--daily-sync is obsolete: the --lecture-sync daemon runs the daily pass. Nothing to do.")
+        print("--daily-sync is obsolete: the --lecture-sync daemon runs the daily pass. "
+              "Run --install to replace this cron line.")
         return
 
-    # Lecture sync (per-lecture daemon)
+    # The sync daemon (lecture timer + daily pass + socket requests)
     if args.lecture_sync:
-        run_lecture_sync(once=False)
+        run_lecture_sync(once=False, check_interval_seconds=args.interval * 60)
         return
     if args.lecture_sync_once:
         run_lecture_sync(once=True)
@@ -9524,6 +9919,10 @@ def main() -> None:
         return
 
     if args.url:
+        if not args.dry_run and not args.download_path:
+            ref_id = _ref_id_from_url(args.url)
+            if ref_id and ref_id in _tracked_ref_ids() and _forward_to_daemon(ref_id):
+                return
         session = _make_session()
         if session is None:
             return
@@ -9532,7 +9931,13 @@ def main() -> None:
         if args.dry_run:
             _print_discovery_preview(args.url, session, DOWNLOAD_FOLDER, debug=args.debug)
             return
-        downloaded, extracted, files_list = process_single_url(args.url, session, DOWNLOAD_FOLDER, debug=args.debug)
+        if not _acquire_sync_lock('cli:url', wait_seconds=600):
+            print("⏳ Another sync has held the lock for 10 minutes. Try again later.")
+            return
+        try:
+            downloaded, extracted, files_list = process_single_url(args.url, session, DOWNLOAD_FOLDER, debug=args.debug)
+        finally:
+            _release_sync_lock()
         print(f"\n🎉 Done. Downloaded {downloaded} new file(s), extracted {extracted} archive(s).")
         if files_list:
             for filepath in files_list:
@@ -9545,6 +9950,8 @@ def main() -> None:
     current_course = _detect_current_course(DOWNLOAD_FOLDER)
     if current_course and not sys.stdin.isatty():
         title, source_url, course_folder = current_course
+        if not args.dry_run and _forward_to_daemon(course_folder):
+            return
         _fetch_single_course(title, source_url, course_folder,
                              dry_run=args.dry_run, debug=args.debug)
         return
