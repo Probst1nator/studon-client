@@ -4,6 +4,7 @@ Covers the failure modes that make a course silently stop syncing: a
 METADATA.md that got truncated to zero bytes, and two StudOn items whose
 download filenames collide on one local path. Run with: pytest -q
 """
+import json
 import os
 import sys
 
@@ -644,3 +645,70 @@ def test_daily_sync_announces_files_fetched_before_a_stopped_run(monkeypatch):
     s.run_daily_sync()
 
     assert (len(runs), notes) == (1, [(2, ["a.pdf", "b.pdf"])])
+
+# --- The bare no-args mode takes the sync lock --------------------------------
+
+def _stub_single_course(tmp_path, monkeypatch, acquire=None):
+    """Point the lock at tmp_path and replace the network calls of _fetch_single_course."""
+    monkeypatch.setattr(s, "SYNC_LOCK_PATH", str(tmp_path / ".studon_sync.lock"))
+    monkeypatch.setattr(s, "_make_session", lambda: object())
+    seen = {}
+
+    def fake_process(url, session, base, debug=False):
+        seen["lock"] = json.loads((tmp_path / ".studon_sync.lock").read_text())
+        return 0, 0, []
+
+    monkeypatch.setattr(s, "process_single_url", fake_process)
+    if acquire is not None:
+        real = s._acquire_sync_lock
+        monkeypatch.setattr(s, "_acquire_sync_lock",
+                            lambda holder, wait_seconds=0.0: real(holder, 0.0))
+    return seen
+
+
+def test_bare_course_fetch_holds_the_lock_while_it_downloads(tmp_path, monkeypatch):
+    folder = tmp_path / "Some Course"
+    folder.mkdir()
+    seen = _stub_single_course(tmp_path, monkeypatch)
+    s._fetch_single_course("Some Course", COURSE_URL, str(folder))
+    assert seen["lock"]["holder"] == "cli:Some Course"
+    assert seen["lock"]["pid"] == os.getpid()
+    assert not (tmp_path / ".studon_sync.lock").exists()  # released afterwards
+
+
+def test_bare_course_fetch_releases_the_lock_when_the_download_fails(tmp_path, monkeypatch):
+    folder = tmp_path / "Some Course"
+    folder.mkdir()
+    _stub_single_course(tmp_path, monkeypatch)
+
+    def boom(*a, **k):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(s, "process_single_url", boom)
+    try:
+        s._fetch_single_course("Some Course", COURSE_URL, str(folder))
+    except RuntimeError:
+        pass
+    assert not (tmp_path / ".studon_sync.lock").exists()
+
+
+def test_bare_course_fetch_does_not_download_while_another_sync_holds_the_lock(tmp_path, monkeypatch):
+    folder = tmp_path / "Some Course"
+    folder.mkdir()
+    seen = _stub_single_course(tmp_path, monkeypatch, acquire=True)
+    # A live process (our parent) holds the lock.
+    (tmp_path / ".studon_sync.lock").write_text(
+        json.dumps({"pid": os.getppid(), "holder": "daily-sync"}), encoding="utf-8")
+    s._fetch_single_course("Some Course", COURSE_URL, str(folder))
+    assert "lock" not in seen  # process_single_url was never called
+    assert (tmp_path / ".studon_sync.lock").exists()  # the other holder's lock is untouched
+
+
+def test_bare_course_dry_run_needs_no_lock(tmp_path, monkeypatch):
+    folder = tmp_path / "Some Course"
+    folder.mkdir()
+    _stub_single_course(tmp_path, monkeypatch)
+    previews = []
+    monkeypatch.setattr(s, "_print_discovery_preview", lambda *a, **k: previews.append(a))
+    s._fetch_single_course("Some Course", COURSE_URL, str(folder), dry_run=True)
+    assert previews and not (tmp_path / ".studon_sync.lock").exists()

@@ -8986,7 +8986,13 @@ def _fetch_single_course(title: str, source_url: str, course_folder: str,
     if dry_run:
         _print_discovery_preview(source_url, session, base, debug=debug)
         return
-    downloaded, extracted, files_list = process_single_url(source_url, session, base, debug=debug)
+    if not _acquire_sync_lock(f"cli:{os.path.basename(course_folder)}", wait_seconds=600):
+        print("⏳ Another sync has held the lock for 10 minutes. Try again later.")
+        return
+    try:
+        downloaded, extracted, files_list = process_single_url(source_url, session, base, debug=debug)
+    finally:
+        _release_sync_lock()
     print(f"\n🎉 Done. Downloaded {downloaded} new file(s), extracted {extracted} archive(s).")
     if files_list:
         for filepath in files_list:
