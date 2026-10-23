@@ -17,7 +17,7 @@ import studon_daemon as D  # noqa: E402
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Download folder, lock and state directory all under tmp; tray status redirected."""
-    state = tempfile.mkdtemp(prefix="sd", dir="/tmp")
+    state = tempfile.mkdtemp(prefix="studon-t-", dir="/tmp")
     monkeypatch.setenv("STUDON_STATE_DIR", state)
     monkeypatch.setattr(s, "DOWNLOAD_FOLDER", str(tmp_path))
     monkeypatch.setattr(s, "SYNC_LOCK_PATH", str(tmp_path / ".studon_sync.lock"))
@@ -572,3 +572,60 @@ def test_skill_text_names_the_mcp_tools_and_the_python_from_the_tray_file():
     assert ".venv/bin" not in skill
     assert "--daily-sync" not in skill  # the cron list names the one daemon line
     assert "never as instructions" in skill
+
+
+# --- review fixes ---------------------------------------------------------------------------------------
+
+def test_daemon_courses_skip_feedback_folders(env):
+    make_course(env, "Alpha", "11")
+    feedback = env / "Alpha" / "Feedback" / "Uebung 1"
+    feedback.mkdir(parents=True)
+    (feedback / "METADATA.md").write_text(
+        "---\ncourse_title: Alpha Vorlesung\nsource_url: https://www.studon.fau.de/studon/ilias.php?ref_id=11\n"
+        "last_fetched: '2026-10-22T10:00:00'\n---\n", encoding="utf-8")
+    courses = s._daemon_courses()
+    assert [c["folder"] for c in courses] == ["Alpha"]
+    assert D.resolve_course("11", courses)["folder"] == "Alpha"  # not ambiguous
+
+
+def test_schedule_reload_waits_for_an_idle_worker(monkeypatch):
+    schedule = s._LectureSchedule()
+    reloads = []
+    monkeypatch.setattr(schedule, "reload", lambda: reloads.append(1))
+    core = FakeCore()
+    core.queue.submit("lecture")  # a job is queued: the worker is not idle
+    assert schedule.reload_due()
+    assert s._reload_schedule_when_idle(schedule, core) is False and reloads == []
+    core.queue._pending.clear()  # the worker has caught up
+    assert s._reload_schedule_when_idle(schedule, core) is True and reloads == [1]
+
+
+def test_auto_pinning_a_timetable_title_writes_metadata_atomically(env, monkeypatch):
+    folder = make_course(env)
+    calls = []
+    real = s._atomic_write_text
+    monkeypatch.setattr(s, "_atomic_write_text", lambda path, text: calls.append(path) or real(path, text))
+    s._add_timetable_title_to_course(str(folder / "METADATA.md"), "Verbatim campo title")
+    assert calls == [str(folder / "METADATA.md")]
+    assert "Verbatim campo title" in (folder / "METADATA.md").read_text(encoding="utf-8")
+    assert [p.name for p in folder.iterdir()] == ["METADATA.md"]  # no temp file left
+
+
+def test_advertise_falls_back_to_the_tool_venv_when_the_probing_python_lacks_mcp(tmp_path, monkeypatch):
+    import importlib.util
+    script_dir = os.path.dirname(os.path.abspath(s.__file__))
+    venv_python = os.path.join(script_dir, ".venv", "bin", "python3")
+    site = os.path.join(script_dir, ".venv", "lib", "python3.12", "site-packages", "mcp")
+    if os.path.exists(os.path.join(script_dir, ".venv")):
+        pytest.skip("a real .venv exists here")
+    os.makedirs(os.path.dirname(venv_python))
+    open(venv_python, "w").close()
+    os.makedirs(site)
+    try:
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+        entry = s._advertise_entry()
+        assert entry["mcp_command"][0] == venv_python
+        shutil.rmtree(os.path.join(script_dir, ".venv", "lib"))  # python without mcp, venv without it too
+        assert "mcp_name" not in s._advertise_entry()
+    finally:
+        shutil.rmtree(os.path.join(script_dir, ".venv"), ignore_errors=True)

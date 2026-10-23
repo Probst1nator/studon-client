@@ -56,7 +56,7 @@ def make_course(root, name, ref_id):
 
 @pytest.fixture
 def stack():
-    base = tempfile.mkdtemp(prefix="sd", dir="/tmp")
+    base = tempfile.mkdtemp(prefix="studon-t-", dir="/tmp")
     downloads = os.path.join(base, "dl")
     state = os.path.join(base, "st")
     os.makedirs(downloads)

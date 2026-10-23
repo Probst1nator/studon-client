@@ -22,7 +22,7 @@ import studon_daemon as D  # noqa: E402
 
 @pytest.fixture
 def sock_dir(monkeypatch):
-    path = tempfile.mkdtemp(prefix="sd", dir="/tmp")
+    path = tempfile.mkdtemp(prefix="studon-t-", dir="/tmp")
     monkeypatch.setenv("STUDON_STATE_DIR", path)
     monkeypatch.delenv("STUDON_DAEMON_SOCKET", raising=False)
     yield path

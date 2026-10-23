@@ -51,13 +51,22 @@ def _advertise_entry() -> dict:
     # writes to tray_status.json as venv_python. It needs the `mcp` package, so
     # the fields are left out when that is missing, and --advertise stays fast
     # (find_spec does not import anything).
+    import glob
     import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    mcp_python = None
     if importlib.util.find_spec("mcp") is not None:
+        mcp_python = sys.executable
+    else:
+        # The installer may probe with a python that lacks `mcp` while the tool's own
+        # venv (created from requirements.txt) has it.
+        venv_python = os.path.join(here, ".venv", "bin", "python3")
+        if os.path.exists(venv_python) and glob.glob(
+                os.path.join(here, ".venv", "lib", "python*", "site-packages", "mcp")):
+            mcp_python = venv_python
+    if mcp_python:
         record["mcp_name"] = "studon"
-        record["mcp_command"] = [
-            sys.executable,
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "studon_mcp.py"),
-        ]
+        record["mcp_command"] = [mcp_python, os.path.join(here, "studon_mcp.py")]
     return record
 
 
@@ -648,8 +657,7 @@ def _add_timetable_title_to_course(metadata_path: str, verbatim_title: str) -> N
         return
     cm.timetable_titles.append(verbatim_title)
     try:
-        with open(metadata_path, 'w', encoding='utf-8') as f:
-            f.write(cm.to_yaml_markdown(Path(metadata_path).parent))
+        _atomic_write_text(metadata_path, cm.to_yaml_markdown(Path(metadata_path).parent))
         logger.info(f"Linked timetable title '{verbatim_title}' → {os.path.basename(os.path.dirname(metadata_path))}")
     except OSError as e:
         logger.error(f"Could not write {metadata_path}: {e}")
@@ -4197,6 +4205,8 @@ def _daemon_courses() -> List[Dict[str, str]]:
     """Tracked courses as dicts for studon_daemon (ref_id, folder, title, path, source_url)."""
     courses = []
     for metadata_path, source_url, course_folder in find_all_metadata_files(DOWNLOAD_FOLDER):
+        if os.sep + "Feedback" + os.sep in course_folder + os.sep:
+            continue  # per-submission folders, not courses (same rule as the status view)
         folder = os.path.basename(course_folder)
         title = folder
         try:
@@ -4508,6 +4518,18 @@ def _lecture_fire(core: "studon_daemon.Daemon", fire_time: datetime,
                       payload={'course': course, 'lecture_start': lecture_start})
 
 
+def _reload_schedule_when_idle(schedule: "_LectureSchedule", core: "studon_daemon.Daemon") -> bool:
+    """Reload the timetable schedule if it is old and the worker is idle.
+
+    A reload can pin timetable titles into METADATA.md, which a running fetch rewrites
+    too, so it waits for an idle worker and tries again on the next tick. The first
+    load after boot goes through here as well. Returns True when it reloaded."""
+    if schedule.reload_due() and core.queue.idle():
+        schedule.reload()
+        return True
+    return False
+
+
 def run_daemon(tray_wait_seconds: int = 120, check_interval_seconds: int = 300) -> None:
     """The host's sync daemon (`--lecture-sync`, from @reboot cron).
 
@@ -4560,7 +4582,6 @@ def run_daemon(tray_wait_seconds: int = 120, check_interval_seconds: int = 300) 
         pass  # not the main thread (tests)
 
     if scheduled:
-        schedule.reload()
         if use_tray:
             try:
                 _tray_login_url = _get_first_course_url()
@@ -4577,8 +4598,7 @@ def run_daemon(tray_wait_seconds: int = 120, check_interval_seconds: int = 300) 
                 if scheduled:
                     if use_tray:
                         _launch_tray()  # idempotent: restart the tray helper if it died
-                    if schedule.reload_due():
-                        schedule.reload()
+                    if _reload_schedule_when_idle(schedule, core):
                         now = datetime.now()
                     daily.tick(core, now)
                     due = schedule.next_due(now)

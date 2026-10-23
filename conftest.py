@@ -9,7 +9,7 @@ import os
 import shutil
 import tempfile
 
-_STATE = tempfile.mkdtemp(prefix="sd", dir="/tmp")
+_STATE = tempfile.mkdtemp(prefix="studon-t-", dir="/tmp")
 os.environ["STUDON_STATE_DIR"] = _STATE
 os.environ.pop("STUDON_DAEMON_SOCKET", None)
 
