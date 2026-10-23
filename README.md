@@ -59,8 +59,8 @@ git clone <repository-url> .
 python3 studon_client.py --install
 ```
 
-`--install` registers both `@reboot` cron entries (`--daily-sync` and
-`--lecture-sync`) plus the weekly `--campo-bescheinigungen` job, adds a
+`--install` registers one `@reboot` cron entry for the sync daemon
+(`--lecture-sync`, which also runs the once-per-day sync) plus the weekly `--campo-bescheinigungen` job, adds a
 `studon-client` shell alias (clipboard quick-fetch, via cli-tools-kit) and a
 "StudOn Client" entry in the application menu that opens the dashboard window,
 optionally persists a download path, and runs the
@@ -249,8 +249,8 @@ Run `python studon_client.py --help` for the complete and current list. Key flag
 | Flag | Purpose |
 |------|---------|
 | `--update-all` | Refresh every tracked course |
-| `--daily-sync` | Cron mode: wait for Firefox login, sync all courses once, exit |
-| `--lecture-sync` | Long-running daemon: per-lecture single-course fetches driven by campo timetable |
+| `--daily-sync` | Obsolete. The daemon runs the daily pass now; this logs a line and exits, so old cron lines stay harmless |
+| `--lecture-sync` | The sync daemon, one per host: per-lecture fetches driven by the campo timetable, the once-per-day sync of all courses, and requests from the command line and the MCP server over a Unix socket |
 | `--lecture-sync-once` | Print resolved campo↔course buckets and the next 5 fires, then exit (testing) |
 | `--map-lectures` | Interactive wizard: link unmapped campo entries to courses, or mark them as no-course |
 | `--discover-from-timetable` | For each Unmapped campo entry, follow the JSF "Detailansicht" button → final StudOn URL and offer to register it as a tracked course |
@@ -372,7 +372,7 @@ The scraper can pick those up automatically:
 
 1. `python3 studon_client.py --install-imap` — prompts for your FAU email and
    IDM password (stored in the system keyring, never on disk).
-2. From then on, `--daily-sync` and `--check-feedback` scan all FAUmail folders
+2. From then on, the daemon's daily pass and `--check-feedback` scan all FAUmail folders
    for matching messages, queue their StudOn exc URLs in
    `.studon_feedback_state.json`, and download the PDFs into
    `<DOWNLOAD_FOLDER>/Feedback/<Course>/<Übungseinheit>/` whenever StudOn is
@@ -409,14 +409,33 @@ Old course files from prior semesters are never touched.
 
 ---
 
+## The daemon and the MCP server
+
+One `--lecture-sync` process per host does all the syncing: lecture fires, the
+once-per-day pass over all courses, and requests from other programs. It
+listens on a Unix socket, `~/.local/state/studon-client/daemon.sock` (mode 600,
+per host, no TCP port). Jobs run one at a time under the sync lock.
+
+- The bare mode (cwd inside a course folder), `<URL>` and `--fetch` send a
+  tracked course to the daemon and wait for it. If no daemon answers, they
+  download in their own process under the same lock.
+- `studon_mcp.py` is a stdio MCP server with the tools `status`, `sync_course`
+  and `recent_updates`. It needs the `mcp` package. `--advertise` names it, so
+  the cli-tools-kit installer can register it with Claude Code and opencode.
+  If the daemon is down, `status` and `recent_updates` read files and
+  `sync_course` reports that nothing was synced.
+- A sync an agent asks for may open the StudOn login page (`interactive`).
+  Timer jobs never do.
+
+---
+
 ## Manual cron setup
 
 If `--install` doesn't fit your platform:
 
 ```bash
 crontab -e
-# Add both:
-@reboot cd /path/to/studon-client && /usr/bin/python3 studon_client.py --daily-sync >> studon_sync.log 2>&1
+# Add:
 @reboot cd /path/to/studon-client && /usr/bin/python3 studon_client.py --lecture-sync >> studon_sync.log 2>&1
 ```
 
@@ -424,13 +443,13 @@ Or as a systemd user service — create `~/.config/systemd/user/studon-sync.serv
 
 ```ini
 [Unit]
-Description=StudOn Daily Sync
+Description=StudOn sync daemon
 After=network.target
 
 [Service]
-Type=oneshot
+Type=simple
 WorkingDirectory=/path/to/studon-client
-ExecStart=/usr/bin/python3 /path/to/studon-client/studon_client.py --daily-sync
+ExecStart=/usr/bin/python3 /path/to/studon-client/studon_client.py --lecture-sync
 StandardOutput=append:/path/to/studon-client/studon_sync.log
 StandardError=append:/path/to/studon-client/studon_sync.log
 
@@ -454,7 +473,7 @@ systemctl --user start studon-sync.service
 
 **campo says "campo-Login abgelaufen" (HTTP 403, login redirect, no cookies)**
 - The command opens campo's login page in the default browser by itself (at most once per 2 minutes) and waits up to 10 minutes for the login, then retries once. If the call is cut off earlier, log in and run the command again. Manual alternative: `python studon_client.py --login campo`.
-- `--daily-sync`, `--lecture-sync` and the weekly `--campo-bescheinigungen` cron line never open a browser (`STUDON_NO_BROWSER=1` does the same for any command). Re-run `--install` to get that variable into an already installed cron line.
+- `--lecture-sync` (the daemon) and the weekly `--campo-bescheinigungen` cron line never open a browser (`STUDON_NO_BROWSER=1` does the same for any command). Re-run `--install` to get that variable into an already installed cron line.
 
 **Cron job not running**
 ```bash
@@ -469,9 +488,9 @@ which python3        # confirm Python path matches cron entry
 
 **Run sync manually in background**
 ```bash
-nohup python studon_client.py --daily-sync > studon_sync.log 2>&1 &
+nohup python studon_client.py --lecture-sync > studon_sync.log 2>&1 &
 ps aux | grep studon_client          # check running
-pkill -f "studon_client.py --daily-sync"  # stop
+pkill -f "studon_client.py --lecture-sync"  # stop
 ```
 
 **Feature requests or unresolvable problems**

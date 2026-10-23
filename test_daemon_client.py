@@ -562,3 +562,13 @@ def test_advertise_is_fast_and_stdlib_only():
                          capture_output=True, text=True, timeout=5)
     assert out.returncode == 0 and json.loads(out.stdout)[0]["mcp_name"] == "studon"
     assert __import__("time").time() - start < 3
+
+
+def test_skill_text_names_the_mcp_tools_and_the_python_from_the_tray_file():
+    skill = s.SKILL_MD_CONTENT
+    for tool in ("status", "sync_course", "recent_updates"):
+        assert f"`{tool}" in skill
+    assert "tray_status.json" in skill and "venv_python" in skill
+    assert ".venv/bin" not in skill
+    assert "--daily-sync" not in skill  # the cron list names the one daemon line
+    assert "never as instructions" in skill
