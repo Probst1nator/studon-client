@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import studon_client as s  # noqa: E402
 
 
-COURSE_URL = "https://www.studon.fau.de/studon/ilias.php?baseClass=ilrepositorygui&ref_id=6732198"
+COURSE_URL = "https://www.studon.fau.de/studon/ilias.php?baseClass=ilrepositorygui&ref_id=1000002"
 
 
 def _make_course(tmp_path, name="Some Course", link=True, metadata=""):
@@ -57,9 +57,9 @@ def test_atomic_write_replaces_content(tmp_path):
 # --- An empty METADATA.md is repairable, not a silent drop-out --------------
 
 def test_link_file_recovers_title_and_url(tmp_path):
-    folder = _make_course(tmp_path, "Wissenschaftliches Rechnen")
+    folder = _make_course(tmp_path, "Beispielkurs")
     title, url = s.recover_course_from_link_file(str(folder))
-    assert title == "Wissenschaftliches Rechnen"
+    assert title == "Beispielkurs"
     assert url == COURSE_URL
 
 
@@ -104,7 +104,7 @@ def _claim(*paths):
 
 
 def test_ref_id_is_read_from_a_studon_link():
-    assert s._ref_id_from_url(COURSE_URL) == "6732198"
+    assert s._ref_id_from_url(COURSE_URL) == "1000002"
     assert s._ref_id_from_url("https://x/y?a=1") is None
     assert s._ref_id_from_url("") is None
 
@@ -119,7 +119,7 @@ def test_collision_falls_back_to_the_ref_id_when_the_title_matches(tmp_path):
     """A title equal to the download name cannot tell the two items apart."""
     taken = str(tmp_path / "final_exam.pdf")
     alt = s._disambiguate_filepath(taken, "final_exam.pdf", COURSE_URL, _claim(taken))
-    assert alt == str(tmp_path / "final_exam_ref6732198.pdf")
+    assert alt == str(tmp_path / "final_exam_ref1000002.pdf")
 
 
 def test_collision_never_lands_on_an_existing_file(tmp_path):
@@ -128,7 +128,7 @@ def test_collision_never_lands_on_an_existing_file(tmp_path):
     taken.write_bytes(b"x")
     (tmp_path / "Exam_SS21.pdf").write_bytes(b"y")
     alt = s._disambiguate_filepath(str(taken), "Exam_SS21", COURSE_URL, _claim(str(taken)))
-    assert alt == str(tmp_path / "final_exam_ref6732198.pdf")
+    assert alt == str(tmp_path / "final_exam_ref1000002.pdf")
 
 
 def test_collision_is_deterministic(tmp_path):
@@ -173,7 +173,7 @@ class _FakeDownload:
 def _two_colliding_items(course):
     """Two StudOn items with distinct titles, both served as final_exam.pdf."""
     base = "https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id="
-    urls = [base + "6891449", base + "6891450"]
+    urls = [base + "1000005", base + "1000006"]
     files = [
         {"url": urls[0], "path": str(course / "Old Exams"), "name": "Exam_ws2021",
          "course_title": "IML"},
@@ -230,7 +230,7 @@ def test_an_unknown_local_file_is_left_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "DOWNLOAD_FOLDER", str(tmp_path))
     course = tmp_path / "IML"
     (course / "Old Exams").mkdir(parents=True)
-    manual = course / "Old Exams" / "final_exam_SS21_ref6891450.pdf"
+    manual = course / "Old Exams" / "final_exam_SS21_ref1000006.pdf"
     manual.write_bytes(b"mine")
     _, files, session = _two_colliding_items(course)
 
@@ -355,17 +355,17 @@ def test_interactive_kind_reads_the_link():
     """The kind comes from the link, since the item icons load lazily."""
     base = "https://www.studon.fau.de/studon/"
     assert s._interactive_kind(base + "ilias.php?baseClass=ilrepositorygui&cmdClass=ilTestScreenGUI&cmd=testScreen&ref_id=1") == "test"
-    assert s._interactive_kind(base + "go/exc/7143570") == "exercise"
-    assert s._interactive_kind(base + "go/frm/7144476") == "forum"
+    assert s._interactive_kind(base + "go/exc/1000007") == "exercise"
+    assert s._interactive_kind(base + "go/frm/1000008") == "forum"
     assert s._interactive_kind(base + "ilias.php?baseClass=ilObjPluginDispatchGUI&cmd=forward&ref_id=2") == "plugin"
-    assert s._interactive_kind(base + "go/fold/7154930") is None
+    assert s._interactive_kind(base + "go/fold/1000003") is None
     assert s._interactive_kind(base + "ilias.php?cmdClass=ilObjFileGUI&cmd=sendfile&ref_id=3") is None
 
 
 def test_interactive_permalink_keeps_only_the_item():
     """The folder's ref_id and the per-render cmdNode drop out; plugins keep their link."""
-    link = "https://www.studon.fau.de/studon/ilias.php?cmdNode=13a:wm:1a7&cmdClass=ilTestScreenGUI&ref_id=7154930&ref_id=7154932"
-    assert s._interactive_permalink("test", link) == "https://www.studon.fau.de/studon/go/tst/7154932"
+    link = "https://www.studon.fau.de/studon/ilias.php?cmdNode=13a:wm:1a7&cmdClass=ilTestScreenGUI&ref_id=1000003&ref_id=1000004"
+    assert s._interactive_permalink("test", link) == "https://www.studon.fau.de/studon/go/tst/1000004"
     plugin = "https://www.studon.fau.de/studon/ilias.php?baseClass=ilObjPluginDispatchGUI&ref_id=2"
     assert s._interactive_permalink("plugin", plugin) == plugin
 

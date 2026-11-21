@@ -3,8 +3,7 @@ import sys
 import json
 
 # --- CRITICAL: respond to --advertise BEFORE any heavy imports ---
-# The tools-installer machinery (used by ~/Synced/repos/AutomatedAlchemy/
-# installer.py, which re-uses ~/Synced/repos/tools/installer.py as a library)
+# An installer built on cli-tools-kit
 # probes each candidate script with `--advertise` and a 5s timeout. The
 # heavy imports below (requests, BeautifulSoup, browser_cookie3, …) would
 # blow the budget, so short-circuit here.
@@ -1629,7 +1628,7 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
             # Note: `target=crs_` is *intentionally* excluded — those links
             # point to other StudOn courses and must not be recursed into,
             # otherwise sub-course files land nested under the parent's tree
-            # (e.g. "Maschinelles Lernen .../Introduction to Machine Learning/").
+            # (e.g. "Parent course/Linked course/").
             is_folder = ('fold' in icon_classes or 'cat' in icon_classes or
                          bool(re.search(r'target=(fold|cat)_', href)) or
                          ('cmd=view' in href and 'ref_id' in href))
@@ -2396,7 +2395,7 @@ FLEET_SYNC_GRACE_SECONDS = 120.0
 
 # --- POST-BOOT SYNCTHING READINESS GATE (root-cause fix for both daemons) ---
 #
-# Both the Workstation and the Ideapad run their sync daemons from `@reboot`,
+# Two hosts that share the download folder run their sync daemons from `@reboot`,
 # which fires *before* Syncthing has connected to its peers. Each host then
 # reads stale local state ("nobody synced today" / no fleet marker yet) and so
 # every host scrapes — and every shared output file (RECENT_UPDATES.md,
@@ -2465,7 +2464,7 @@ def _syncthing_folder_id_for_path(path: str, folders: Dict[str, str]) -> Optiona
     """Find the Syncthing folder id whose path is `path` or an ancestor of it.
 
     DOWNLOAD_FOLDER is typically a sub-path of a shared folder (e.g.
-    ~/Synced/OneDrive/Studium/KIM4 inside the `OneDrive` folder), so we pick
+    ~/Sync/Docs/Courses inside the `Docs` folder), so we pick
     the longest matching folder root that contains `path`.
     """
     target = os.path.realpath(os.path.expanduser(path))
@@ -2601,7 +2600,7 @@ def _wait_for_syncthing_ready(
 def _fleet_synced_today(grace_seconds: float = FLEET_SYNC_GRACE_SECONDS) -> bool:
     """First-boot-wins guard: has another fleet host already synced today?
 
-    Both the Workstation and the Ideapad run `@reboot --daily-sync`, and the
+    Two hosts can both run `@reboot --daily-sync`, and the
     sync state (RECENT_UPDATES.md "Last updated:" line) lives inside the
     Syncthing-replicated download folder. Checking the state only once at
     process start is not enough: the @reboot daemon usually starts before
@@ -3314,7 +3313,7 @@ class StudonTray:
         waiting_login is latched into the file by whichever sync process is
         blocked on the login; only that process clears it. When it exits (the
         daily sync finishes its run, or is killed) the flag would otherwise
-        stick and the tray would demand a login forever — the 2026-09-01 bug.
+        stick and the tray would demand a login forever.
         Trust the flag only while its writer is still alive.
         """
         state = st.get("state", "idle")
@@ -3747,8 +3746,8 @@ def _has_display() -> bool:
 # When --daily-sync runs in a headless/no-display context (the @reboot cron on a
 # server with no interactive session) and the StudOn session is expired, there is
 # no way for a human to complete the Firefox login — the tray icon can't be shown.
-# Polling forever in that case just thrashed the Workstation log on 2026-06-07
-# (an expired session at boot spun every few minutes until killed by hand). Bound
+# Polling forever in that case only fills the log (an expired session at boot
+# spins every few minutes until killed by hand). Bound
 # the total no-display wait and exit instead; the @reboot cron retries on next
 # boot and the fleet-guard (_fleet_synced_today) covers today. A real desktop
 # session (display present) keeps the unbounded tray wait — the user can still log
@@ -3812,7 +3811,7 @@ def run_daily_sync(check_interval_seconds: int = 300) -> None:
                     if not _has_display():
                         # No graphical session: a human can never complete the
                         # Firefox login here, so bound the total wait instead of
-                        # spinning forever (the 2026-06-07 Workstation incident).
+                        # spinning forever.
                         now = time.time()
                         if headless_wait_started is None:
                             headless_wait_started = now
@@ -3834,7 +3833,7 @@ def run_daily_sync(check_interval_seconds: int = 300) -> None:
             _dismiss_login_prompt()
             _write_tray_status(state="idle")
 
-            # First-boot-wins guard: another fleet host (Workstation/Ideapad)
+            # First-boot-wins guard: another fleet host
             # may have completed today's sync while this daemon was waiting
             # for the Firefox login. Re-check the Syncthing-synced state right
             # before scraping — includes a grace wait so a freshly-booted host
@@ -4721,7 +4720,7 @@ def show_startup_overview(download_folder: str) -> None:
 
 
 # --- Install / remove: cron via CronInstaller, shell alias via ToolInstaller ---
-# Contract: ../cli-tools-kit/PROTOCOL.md. Versions before this change wrote the
+# Contract: PROTOCOL.md of cli-tools-kit. Versions before this change wrote the
 # cron lines with a raw `crontab -` and a studon-client() function straight
 # into ~/.bashrc. Both --install and --remove strip those legacy entries, so a
 # host converges on the kit-managed ones without duplicates.
@@ -4740,7 +4739,7 @@ def _cron_lines(check_interval: int = 5) -> List[str]:
     python = sys.executable
     # @reboot cron starts without the desktop session's environment. With these
     # two the daily sync can show its login tray icon and wait for the login, as
-    # the hand-written lines before 2026-09-22 did. Without them it falls back
+    # the hand-written lines of earlier versions did. Without them it falls back
     # to notify-send and gives up the wait (_has_display()). Only when --install
     # runs inside a desktop session: on a headless host a forced DISPLAY would
     # make the daily sync wait for a login forever instead of giving up.
@@ -4884,10 +4883,8 @@ def _run_uninstall() -> None:
 # Single source of truth for ~/.claude/skills/studon-client/SKILL.md. Update
 # this when CLI flags change so `python3 studon_client.py --install-skill` re-
 # registers a fresh manifest. Kept inline so the script stays self-contained.
-# Renamed twice: `studon` → `search-studon` on 2026-06-07 (legibility, grouping
-# with sibling source-fetcher skills like `search-youtube`), then
-# `search-studon` → `studon-client` on 2026-09-02 to satisfy the one-identity
-# naming rule (repo name = bash alias = skill name).
+# Renamed twice: `studon` → `search-studon`, then `search-studon` →
+# `studon-client`, so that repo name, bash alias and skill name are one.
 SKILL_DIR  = Path.home() / '.claude' / 'skills' / 'studon-client'
 SKILL_FILE = SKILL_DIR / 'SKILL.md'
 # Both earlier names left a skill dir behind; prune them on (un)install so other
@@ -4938,7 +4935,7 @@ downloaded)". The console says how many there are, and `--dry-run` lists them.
 - "Was kommt diese Woche an Vorlesungen?" → `--timetable` → reads `timetable.md`.
 - "Wie steht mein Studienfortschritt?" / "welche Module hab ich bestanden?" → `--modulplan` (deterministic, no Pre-Click) → `Modulplan.md` with Nr/Titel/Status/Semester/Versuch/ECTS for every module in the Studienplan + ECTS-Bilanz footer.
 - "Welche Prüfungsanmeldungen laufen?" → `--campo-pruefungen` (requires Prüfungs-Detailansichten pre-opened in Firefox — Zeiträume live only on per-Prüfung Detail views, not the deterministic Modul-Detail views).
-- "Wo bin ich diesen Semester angemeldet?" / "wann ist Klausur X?" / "welche Räume hat Vorlesung Y?" → `--belegungen` (deterministic, no Pre-Click) → `Belegungen.md` + `Belegungen.json` with angemeldete Prüfungen (Nr/Form/Prüfer/Termin/Status) + Veranstaltungen (Typ/Titel/Termin+Raum/Dozent). Beleg im Streitfall. Pure data — change-detection/notification lives in the sibling **belegungen-watcher** tool (`~/Synced/repos/AutomatedAlchemy/belegungen-watcher/main.py`), which consumes `Belegungen.json` and fires `notify-send` on Termin-Konkretisierung / Status-Flip.
+- "Wo bin ich diesen Semester angemeldet?" / "wann ist Klausur X?" / "welche Räume hat Vorlesung Y?" → `--belegungen` (deterministic, no Pre-Click) → `Belegungen.md` + `Belegungen.json` with angemeldete Prüfungen (Nr/Form/Prüfer/Termin/Status) + Veranstaltungen (Typ/Titel/Termin+Raum/Dozent). Beleg im Streitfall. Pure data — change-detection/notification lives in the sibling **belegungen-watcher** tool, which consumes `Belegungen.json` and fires `notify-send` on Termin-Konkretisierung / Status-Flip.
 - "Stimmt meine ECTS-Bilanz?" / "warum sagen `lernplan.md` und Modulplan unterschiedliche ECTS?" / "welche Modul-Anmeldungen haben keine Belegung?" / "BAföG-relevante ECTS-Zahl" → `--reconcile` → `Reconciliation.md`. Wenn `Bescheinigungen/Notenübersicht*Module*.pdf` existiert (lade einmalig via `--campo-bescheinigungen`), wird **die PDF zur kanonischen ECTS-Quelle** (Prüfungsamt-signiert, BAföG-relevant) — der Front-Page-Undercount wird automatisch sichtbar gemacht. Sections: (1) Belegungen-Prüfung → Modulplan-Modul-Match, (2) Modulplan-Angemeldet ohne Belegung, (3) Bestanden-Module ohne `X/Y`-Suffix, (4) PDF-Inhalt mit Gap-zu-Modulplan pro Modul, (5) Lücken die der Modulplan unterläuft.
 - "Suche Kurs X in campo" / "wie viele ECTS hat …" → `--campo-search "<query>" [--term 'eq|1|2026']` (prints LV-Treffer + ECTS to stdout; default Semester = aktuelles).
 - "Welche Module hat Studiengang X?" / "was hat sich mit der neuen PO geändert?" / "Vergleich KIM mit MWT" → `--modulhandbuch "<Fach>" ["<Fach>" …] [--abschluss B.Sc.] [--po 20232|latest] [--ects] [--json]` (campo's public Modulhandbuch, one table per PO version, comparison table for two or more; no login). Use it instead of a web search for curriculum questions. `--ects` takes a few minutes for three programmes.
@@ -5087,8 +5084,8 @@ def _is_skill_installed() -> bool:
 def _prune_legacy_skill_dirs() -> None:
     """Remove the skill dirs left by the two earlier skill names.
 
-    2026-06-07 renamed `studon` → `search-studon`, 2026-09-02 renamed
-    `search-studon` → `studon-client` so repo, bash alias and skill share one
+    `studon` became `search-studon`, then
+    `search-studon` became `studon-client` so repo, bash alias and skill share one
     name. Only a dir that holds our SKILL.md is touched; anything else with the
     same name is left alone.
     """
@@ -6898,8 +6895,8 @@ def _iter_campo_detail_pages(session: requests.Session,
     deterministically via unitId/periodId from --modulplan).
 
     The scan walks up to *max_flow* flows and stops early after *max_empty_flows*
-    consecutive flows that yielded no Detail-hit. A fresh session probe on
-    2026-06-02 minted key `e63s1`, so the old `max_flow=12` silently missed
+    consecutive flows that yielded no Detail-hit. A fresh session probe once
+    minted key `e63s1`, so the old `max_flow=12` silently missed
     valid Detailansichten in the e13..e60 range — hence the bumped default.
     """
     base = CAMPO_STUDY_PLANNER_URL + '&_flowExecutionKey='

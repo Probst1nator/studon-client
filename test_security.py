@@ -410,7 +410,7 @@ def test_extract_studon_link_rejects_substring_lookalikes():
 
 
 # --- First-boot-wins guard: daily sync must not run twice across fleet hosts ---
-# The Workstation and the Ideapad both run `@reboot --daily-sync`; the sync
+# Two hosts can both run `@reboot --daily-sync`; the sync
 # state (RECENT_UPDATES.md "Last updated:" line) lives in the Syncthing-synced
 # download folder. Without re-checking that state right before scraping, both
 # hosts scrape on the same morning and every shared output file conflicts.
@@ -554,7 +554,7 @@ def test_enrollment_download_refuses_protocol_relative_anchor(tmp_path):
 
 _SYNCTHING_CONFIG_XML = """<configuration>
   <gui enabled="true"><address>127.0.0.1:8384</address><apikey>TESTKEY123</apikey></gui>
-  <folder id="OneDrive" path="{base}"></folder>
+  <folder id="Docs" path="{base}"></folder>
   <folder id="other" path="/some/other/path"></folder>
 </configuration>
 """
@@ -593,12 +593,12 @@ def _make_rest_router(responses):
 
 
 def test_read_syncthing_config_parses_apikey_and_folders(tmp_path, monkeypatch):
-    cfg = _write_syncthing_config(tmp_path, str(tmp_path / "Sync" / "OneDrive"))
+    cfg = _write_syncthing_config(tmp_path, str(tmp_path / "Sync" / "Docs"))
     monkeypatch.setattr(s, 'SYNCTHING_CONFIG_PATHS', [cfg])
     apikey, folders = s._read_syncthing_config()
     assert apikey == "TESTKEY123"
-    # The OneDrive path is keyed by its realpath; id resolves correctly.
-    assert "OneDrive" in folders.values()
+    # The Docs path is keyed by its realpath; id resolves correctly.
+    assert "Docs" in folders.values()
 
 
 def test_read_syncthing_config_returns_none_when_absent(tmp_path, monkeypatch):
@@ -607,14 +607,14 @@ def test_read_syncthing_config_returns_none_when_absent(tmp_path, monkeypatch):
 
 
 def test_syncthing_folder_id_picks_longest_prefix(tmp_path):
-    base = str(tmp_path / "Sync" / "OneDrive")
-    deep = base + "/Studium/KIM4"
+    base = str(tmp_path / "Sync" / "Docs")
+    deep = base + "/Studium/Courses"
     folders = {
-        os.path.realpath(str(tmp_path / "Sync")): "Synced",
-        os.path.realpath(base): "OneDrive",
+        os.path.realpath(str(tmp_path / "Sync")): "Outer",
+        os.path.realpath(base): "Docs",
     }
-    # KIM4 is under both Synced and OneDrive — the longer (OneDrive) wins.
-    assert s._syncthing_folder_id_for_path(deep, folders) == "OneDrive"
+    # Courses is under both Outer and Docs: the longer (Docs) wins.
+    assert s._syncthing_folder_id_for_path(deep, folders) == "Docs"
 
 
 def test_syncthing_folder_id_none_when_uncovered(tmp_path):
@@ -625,11 +625,11 @@ def test_syncthing_folder_id_none_when_uncovered(tmp_path):
 def test_wait_for_syncthing_ready_true_when_peer_and_folder_in_sync(tmp_path, monkeypatch):
     """Happy path: a peer is connected and the folder is at 100% — returns True
     without ever falling back to the blind sleep."""
-    base = str(tmp_path / "Sync" / "OneDrive")
+    base = str(tmp_path / "Sync" / "Docs")
     os.makedirs(base)
     cfg = _write_syncthing_config(tmp_path, base)
     monkeypatch.setattr(s, 'SYNCTHING_CONFIG_PATHS', [cfg])
-    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', os.path.join(base, "Studium", "KIM4"))
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', os.path.join(base, "Studium", "Courses"))
     monkeypatch.setattr(s.requests, 'get', _make_rest_router({
         "/rest/system/ping": {"ping": "pong"},
         "/rest/system/connections": {"connections": {"PEER1": {"connected": True}}},
@@ -653,7 +653,7 @@ def test_wait_for_syncthing_ready_falls_back_when_no_config(tmp_path, monkeypatc
 
 def test_wait_for_syncthing_ready_falls_back_when_folder_uncovered(tmp_path, monkeypatch):
     """DOWNLOAD_FOLDER not covered by any Syncthing folder → blind fallback."""
-    cfg = _write_syncthing_config(tmp_path, "/some/other/onedrive")
+    cfg = _write_syncthing_config(tmp_path, "/some/other/docs")
     monkeypatch.setattr(s, 'SYNCTHING_CONFIG_PATHS', [cfg])
     monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path / "elsewhere"))
     slept = []
@@ -666,7 +666,7 @@ def test_wait_for_syncthing_ready_falls_back_when_folder_uncovered(tmp_path, mon
 
 def test_wait_for_syncthing_ready_falls_back_when_api_unreachable(tmp_path, monkeypatch):
     """Syncthing config exists but the REST API ping errors → blind fallback."""
-    base = str(tmp_path / "Sync" / "OneDrive")
+    base = str(tmp_path / "Sync" / "Docs")
     os.makedirs(base)
     cfg = _write_syncthing_config(tmp_path, base)
     monkeypatch.setattr(s, 'SYNCTHING_CONFIG_PATHS', [cfg])
@@ -683,7 +683,7 @@ def test_wait_for_syncthing_ready_falls_back_when_api_unreachable(tmp_path, monk
 def test_wait_for_syncthing_ready_times_out_then_falls_back(tmp_path, monkeypatch):
     """Daemon is up but never reaches in-sync within the timeout → blind
     fallback. The poll-sleep is patched out so the timeout is reached fast."""
-    base = str(tmp_path / "Sync" / "OneDrive")
+    base = str(tmp_path / "Sync" / "Docs")
     os.makedirs(base)
     cfg = _write_syncthing_config(tmp_path, base)
     monkeypatch.setattr(s, 'SYNCTHING_CONFIG_PATHS', [cfg])
@@ -789,8 +789,8 @@ def test_lecture_marker_prunes_stale_entries(tmp_path, monkeypatch):
 # run_daily_sync waits for a Firefox login when the StudOn session is expired.
 # In a headless @reboot/cron context (no DISPLAY) no human can ever complete
 # that login, so the wait must be bounded and the daemon must exit — otherwise
-# it polls forever (the 2026-06-07 Workstation incident: an expired session at
-# boot spun the log every few minutes until killed by hand). With a graphical
+# it polls forever (an expired session at boot spins the log every few minutes
+# until killed by hand). With a graphical
 # session the wait must stay unbounded so the user can still log in.
 
 def _stub_daily_sync_preamble(monkeypatch):
