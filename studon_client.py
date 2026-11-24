@@ -1589,6 +1589,7 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
             new_path = os.path.join(current_path, name)
             if debug:
                 print(f"   ↳ Entering folder: {name}")
+            os.makedirs(new_path, exist_ok=True)
             discover_items_recursive(url, new_path, session, file_list, course_title, debug, _visited, interactive_list)
 
     NAV_TEXTS = {'home', 'back', 'up', 'zurück', 'startseite', 'zur übersicht', 'breadcrumb'}
