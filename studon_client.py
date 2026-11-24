@@ -980,6 +980,21 @@ def clean_filename(name: str) -> str:
 _BOT_CHECK_TITLE = re.compile(r"making sure you.{1,8}re not a bot", re.IGNORECASE)
 _bot_check_state = {"seen": False, "last_warned": 0.0}
 
+# The pass that Firefox gets from StudOn's bot protection is stored in cookies on
+# .fau.de (fau-studon-anubis-auth, seen 2026-11-24), not on the StudOn host. A
+# load for STUDON_DOMAIN alone leaves it out, and every request gets the bot page.
+_BOT_PASS_COOKIE_PREFIX = 'fau-studon-anubis'
+
+
+def _firefox_studon_cookies(loader=None):
+    """Firefox's StudOn cookies plus the bot-protection pass cookies from .fau.de."""
+    loader = loader or browser_cookie3.firefox
+    jar = loader(domain_name=STUDON_DOMAIN)
+    for cookie in loader(domain_name='fau.de'):
+        if cookie.name.startswith(_BOT_PASS_COOKIE_PREFIX):
+            jar.set_cookie(cookie)
+    return jar
+
 
 def _is_bot_check_page(html: Optional[str]) -> bool:
     """True when a response is StudOn's bot-protection page, not an ILIAS page.
@@ -2274,7 +2289,7 @@ def can_access_studon() -> bool:
     _bot_check_state["seen"] = False
     try:
         # Load Firefox cookies
-        cj = browser_cookie3.firefox(domain_name=STUDON_DOMAIN)
+        cj = _firefox_studon_cookies()
         session = requests.Session()
         session.cookies.update(cj)
         session.headers.update({'User-Agent': 'Mozilla/5.0'})
@@ -2758,7 +2773,7 @@ def update_all_courses(debug: bool = False, session: Optional[requests.Session] 
     try:
         if session is None:
             try:
-                cj = browser_cookie3.firefox(domain_name=STUDON_DOMAIN)
+                cj = _firefox_studon_cookies()
                 session = requests.Session()
                 session.cookies.update(cj)
                 session.headers.update({'User-Agent': 'Mozilla/5.0'})
@@ -4093,7 +4108,7 @@ def _lecture_fetch_one(course: TrackedCourse) -> Tuple[int, int, List[str]]:
     Returns (downloaded, extracted, downloaded_file_paths).
     """
     try:
-        cj = browser_cookie3.firefox(domain_name=STUDON_DOMAIN)
+        cj = _firefox_studon_cookies()
     except Exception as e:
         raise FirefoxCookieError(e)
     session = requests.Session()
@@ -4790,7 +4805,7 @@ def run_discover_from_timetable(debug: bool = False) -> None:
     # Separate session for the StudOn downloader (different cookie domain).
     try:
         studon_session = requests.Session()
-        studon_session.cookies.update(browser_cookie3.firefox(domain_name=STUDON_DOMAIN))
+        studon_session.cookies.update(_firefox_studon_cookies())
         studon_session.headers.update({'User-Agent': 'Mozilla/5.0'})
     except Exception as e:
         print(f"❌ Could not load Firefox cookies for {STUDON_DOMAIN}: {e}")
@@ -6316,7 +6331,7 @@ def _run_uninstall_imap() -> None:
 def _make_session() -> Optional[requests.Session]:
     """Load Firefox cookies and return an authenticated session, or None on failure."""
     try:
-        cj = browser_cookie3.firefox(domain_name=STUDON_DOMAIN)
+        cj = _firefox_studon_cookies()
         session = requests.Session()
         session.cookies.update(cj)
         session.headers.update({'User-Agent': 'Mozilla/5.0'})
@@ -6373,7 +6388,7 @@ def _try_load_cookies_from_browser(browser_name: str) -> Optional[requests.Sessi
         logger.debug(f"browser_cookie3 has no loader for '{browser_name}'")
         return None
     try:
-        cookie_jar = loader_func(domain_name=STUDON_DOMAIN)
+        cookie_jar = _firefox_studon_cookies(loader_func)
         session = requests.Session()
         session.cookies.update(cookie_jar)
         session.headers.update({'User-Agent': 'Mozilla/5.0'})
