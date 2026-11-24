@@ -8798,6 +8798,116 @@ def run_fetch_courses(targets: List[str], debug: bool = False) -> None:
         _release_sync_lock()
 
 
+# --- Export of a running test pass (--test-export) ---
+# The parsing lives in studon_testpass.py. Only GET requests: the overview and
+# each question's showQuestion link, the same requests as clicking through the
+# overview. Nothing is saved, checked or submitted.
+
+def _fetch_test_image(session: requests.Session, url: str, question_url: str) -> Optional[bytes]:
+    """Download one question image; on an expired access token reload the question page once."""
+    import html as html_lib
+    from studon_testpass import image_key
+    for attempt in range(2):
+        if not _url_host_matches(url, STUDON_DOMAIN):
+            return None
+        try:
+            r = session.get(url, timeout=30)
+        except requests.RequestException:
+            r = None
+        if r is not None and r.status_code == 200 and r.headers.get('content-type', '').startswith('image/'):
+            return r.content
+        if attempt == 0:
+            page = session.get(question_url, timeout=30).text
+            path = urlparse(image_key(url)).path.split('/studon/', 1)[-1]
+            m = re.search(re.escape(path) + r'\?[^"\'\s<>]*', html_lib.unescape(page))
+            if not m:
+                return None
+            url = urljoin(question_url, m.group(0))
+    return None
+
+
+def _test_export_folder(summary: Dict, out_dir: Optional[str]) -> str:
+    """--out, else <tracked course>/Tests/<title> for the deepest tracked course in the breadcrumb,
+    else <downloads>/Tests/<title>."""
+    if out_dir:
+        return str(Path(out_dir).expanduser())
+    name = clean_filename(summary['title']) or 'Test'
+    tracked = _tracked_ref_ids()
+    for ref_id in reversed(summary['breadcrumb_ref_ids']):
+        if ref_id in tracked:
+            return os.path.join(tracked[ref_id], 'Tests', name)
+    return os.path.join(DOWNLOAD_FOLDER, 'Tests', name)
+
+
+def run_test_export(url: str, out_dir: Optional[str] = None) -> int:
+    """Write Fragen.md, Fragen.html and bilder/ for a running test pass (--test-export).
+
+    *url* is any page of the pass (a question or the overview) as Firefox shows it.
+    Returns the exit code.
+    """
+    import hashlib
+    import studon_testpass as tp
+    summary_url = tp.player_summary_url(url) if _url_host_matches(url, STUDON_DOMAIN) else None
+    if summary_url is None:
+        print("❌ Not a link from a running StudOn test pass. Start or continue the test in Firefox,\n"
+              "   open any question or the overview (\"Übersicht\") and pass that address.")
+        return 2
+    session = _make_session()
+    if session is None:
+        return 1
+    response = session.get(summary_url, timeout=30)
+    if not _url_host_matches(response.url, STUDON_DOMAIN):
+        print(_LOGIN_HINT)
+        return 1
+    summary = tp.parse_summary(response.text, response.url)
+    if not summary['questions']:
+        print("❌ The overview lists no questions. The pass may be finished, or Firefox is not logged in.\n"
+              f"   Opened: {response.url}")
+        return 1
+
+    folder = _test_export_folder(summary, out_dir)
+    image_dir = os.path.join(folder, 'bilder')
+    os.makedirs(image_dir, exist_ok=True)
+    print(f"📝 {summary['title']}: {len(summary['questions'])} questions → {folder}")
+
+    saved: Dict[str, str] = {}
+    questions = []
+    for item in summary['questions']:
+        if not (_url_host_matches(item['url'], STUDON_DOMAIN) and tp.is_question_link(item['url'])):
+            print(f"   ⏭️  {item['nr']}: unexpected link, skipped")
+            continue
+        page = session.get(item['url'], timeout=30).text
+        for image_url in tp.content_image_urls(page):
+            key = tp.image_key(image_url)
+            if key in saved:
+                continue
+            data = _fetch_test_image(session, image_url, item['url'])
+            if data is None:
+                print(f"   ⚠️  image not downloaded: {key}")
+                saved[key] = image_url
+                continue
+            stem, ext = os.path.splitext(os.path.basename(urlparse(key).path))
+            local = f"{clean_filename(stem)[:40]}_{hashlib.sha1(key.encode()).hexdigest()[:6]}{ext.lower()}"
+            with open(os.path.join(image_dir, local), 'wb') as fh:
+                fh.write(data)
+            saved[key] = f'bilder/{local}'
+        parsed = tp.parse_question(page, image_ref=lambda u: saved.get(tp.image_key(u), u))
+        parsed.update(nr=item['nr'], answered=item['answered'], marked=item['marked'])
+        questions.append(parsed)
+        print(f"   {item['nr']:>2}. {parsed['title']}  {parsed['kind_label']}")
+        time.sleep(0.4)
+
+    fetched_at = datetime.now().strftime('%Y-%m-%d %H:%M')
+    with open(os.path.join(folder, 'Fragen.md'), 'w', encoding='utf-8') as fh:
+        fh.write(tp.render_markdown(summary['title'], summary_url, fetched_at, questions))
+    with open(os.path.join(folder, 'Fragen.html'), 'w', encoding='utf-8') as fh:
+        fh.write(tp.render_html(summary['title'], questions))
+    images = sum(1 for v in saved.values() if v.startswith('bilder/'))
+    print(f"✅ {len(questions)} questions, {images} images. Fragen.md and Fragen.html in {folder}")
+    print("   The marks are your current selections in the pass, not the model solution.")
+    return 0
+
+
 def _filename_from_content_disposition(cd: str, fallback: str) -> str:
     """Extract filename from a Content-Disposition header (prefers RFC 5987 filename*=)."""
     from urllib.parse import unquote
@@ -9752,6 +9862,12 @@ def main() -> None:
                        help='With --add: skip the background download; the daemon\'s next daily pass fetches the files')
     parser.add_argument('--fetch', nargs='+', metavar='REF',
                        help='Download courses you are a member of, one after another, in the foreground')
+    parser.add_argument('--test-export', metavar='URL',
+                       help='Write the questions of a running test pass (any question or overview link from '
+                            'Firefox) with your current selections and the images to Fragen.md + Fragen.html. '
+                            'Only opens the pages; never starts, saves or submits a test.')
+    parser.add_argument('--out', metavar='DIR',
+                       help='With --test-export: output folder (default: <course>/Tests/<test title>)')
     parser.add_argument('--campo-bescheinigungen', action='store_true',
                        help='Download all PDFs from campo Notenübersicht / personExamsReadonly page (Notenübersicht, BAföG-§48, ord. Studium, angemeldete Prüfungen, ...) into <downloads>/Bescheinigungen/')
     parser.add_argument('--campo-enrollment-bescheinigungen', action='store_true',
@@ -9861,6 +9977,8 @@ def main() -> None:
     if args.fetch:
         run_fetch_courses(args.fetch, debug=args.debug)
         return
+    if args.test_export:
+        sys.exit(run_test_export(args.test_export, out_dir=args.out))
 
     # --- Campo Notenübersicht / Bescheinigungen (PDF bulk download) ---
     if args.campo_bescheinigungen:
