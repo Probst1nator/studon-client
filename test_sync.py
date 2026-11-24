@@ -646,6 +646,7 @@ def test_daily_sync_announces_files_fetched_before_a_stopped_run(monkeypatch):
 
     assert (len(runs), notes) == (1, [(2, ["a.pdf", "b.pdf"])])
 
+
 # --- The bare no-args mode takes the sync lock --------------------------------
 
 def _stub_single_course(tmp_path, monkeypatch, acquire=None):

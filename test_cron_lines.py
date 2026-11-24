@@ -1,6 +1,6 @@
 """The @reboot cron lines carry the desktop session's DISPLAY and D-Bus address.
 
-Without them the daily sync cannot show its login tray icon and stops waiting
+Without them the daemon (daily pass included) cannot show its login tray icon and stops waiting
 for the login. Run with: pytest -q
 """
 import os
@@ -16,14 +16,13 @@ import studon_client as s  # noqa: E402
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux cron only")
 def test_reboot_lines_carry_the_session_env(monkeypatch):
     monkeypatch.setenv("DISPLAY", ":1")
-    daily, lecture, weekly = s._cron_lines()
+    lecture, weekly = s._cron_lines()  # one @reboot line: the daemon runs the daily pass too
     bus = f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{os.getuid()}/bus"
-    for line in (daily, lecture):
-        assert line.startswith("@reboot ")
-        assert f"&& DISPLAY=:1 {bus} {sys.executable} " in line
+    assert lecture.startswith("@reboot ")
+    assert f"&& DISPLAY=:1 {bus} {sys.executable} " in lecture
     assert "DISPLAY=" not in weekly
-    assert daily.endswith("--daily-sync")
     assert lecture.endswith("--lecture-sync")
+    assert "--daily-sync" not in lecture
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux cron only")

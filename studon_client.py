@@ -4370,6 +4370,10 @@ def _job_daily(job: "studon_daemon.Job") -> Dict:
         _write_tray_status(state="syncing")
         success, n_downloaded, n_extracted, session_expired, downloaded_files = update_all_courses()
         if not success:
+            if downloaded_files:
+                # A run that stopped part-way still fetched these. The retry
+                # finds them on disk and would never announce them.
+                _send_desktop_notification(n_downloaded, n_extracted, downloaded_files)
             if session_expired:
                 logger.warning("Daily sync: session expired during update; will retry after login.")
                 return {'state': studon_daemon.FAILED, 'code': 'login_required', 'message': 'session expired'}
