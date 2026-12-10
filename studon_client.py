@@ -1266,6 +1266,39 @@ def _check_archive_limits(member_count: int, total_bytes: int, name: str) -> Non
             f"{name}: {total_bytes} bytes unpacked (limit {MAX_ARCHIVE_UNCOMPRESSED_BYTES})")
 
 
+class BodyTooLargeError(ValueError):
+    """A response body is larger than MAX_DOWNLOAD_BYTES."""
+
+
+def _bounded_body(resp) -> bytes:
+    """The body of *resp*, read with the MAX_DOWNLOAD_BYTES cap.
+
+    Pass stream=True on the request so nothing is read before this check.
+    Checks Content-Length first, then the bytes actually received. A response
+    without iter_content (a test double) is checked by the length of .content.
+    """
+    declared = (getattr(resp, 'headers', None) or {}).get('Content-Length', '')
+    if str(declared).isdigit() and int(declared) > MAX_DOWNLOAD_BYTES:
+        raise BodyTooLargeError(f"Content-Length {declared} over {MAX_DOWNLOAD_BYTES}")
+    if not hasattr(resp, 'iter_content'):
+        body = resp.content
+        if len(body) > MAX_DOWNLOAD_BYTES:
+            raise BodyTooLargeError(f"body over {MAX_DOWNLOAD_BYTES} bytes")
+        return body
+    parts, total = [], 0
+    try:
+        for chunk in resp.iter_content(chunk_size=65536):
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise BodyTooLargeError(f"body over {MAX_DOWNLOAD_BYTES} bytes")
+            parts.append(chunk)
+    finally:
+        close = getattr(resp, 'close', None)
+        if close:
+            close()
+    return b''.join(parts)
+
+
 def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool = False) -> bool:
     """Write *head* and *chunks* to *path*; stop and delete the file past MAX_DOWNLOAD_BYTES.
 
@@ -1278,17 +1311,28 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
         os.unlink(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     written = 0
-    with os.fdopen(os.open(path, flags, 0o666), 'wb') as f:
-        if head:
-            f.write(head)
-            written += len(head)
-        for chunk in chunks:
-            written += len(chunk)
-            if written > MAX_DOWNLOAD_BYTES:
-                break
-            f.write(chunk)
-        else:
-            return True
+    complete = False
+    fd = os.open(path, flags, 0o666)  # a failure here leaves nothing of ours to delete
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            if head:
+                f.write(head)
+                written += len(head)
+            for chunk in chunks:
+                written += len(chunk)
+                if written > MAX_DOWNLOAD_BYTES:
+                    break
+                f.write(chunk)
+            else:
+                complete = True
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    if complete:
+        return True
     try:
         os.remove(path)
     except OSError:
@@ -8919,11 +8963,14 @@ def _fetch_test_image(session: requests.Session, url: str, question_url: str) ->
         if not _url_host_matches(url, STUDON_DOMAIN):
             return None
         try:
-            r = session.get(url, timeout=30)
+            r = session.get(url, timeout=30, stream=True)
         except requests.RequestException:
             r = None
         if r is not None and r.status_code == 200 and r.headers.get('content-type', '').startswith('image/'):
-            return r.content
+            try:
+                return _bounded_body(r)
+            except (BodyTooLargeError, requests.RequestException):
+                return None
         if attempt == 0:
             page = session.get(question_url, timeout=30).text
             path = urlparse(image_key(url)).path.split('/studon/', 1)[-1]
@@ -9110,16 +9157,17 @@ def fetch_campo_exam_documents(output_dir: Optional[str] = None, dry_run: bool =
         payload[btn_name] = btn_name
 
         try:
-            post = s.post(action, data=payload, timeout=120,
+            post = s.post(action, data=payload, timeout=120, stream=True,
                           allow_redirects=True, headers={'Referer': page.url})
-        except requests.RequestException as e:
+            body = _bounded_body(post)
+        except (requests.RequestException, BodyTooLargeError) as e:
             print(f"   ✗ [{idx}] {label}: POST failed ({e})")
             continue
 
         ct = (post.headers.get('Content-Type') or '').lower()
-        is_pdf = 'pdf' in ct or post.content[:4] == b'%PDF'
+        is_pdf = 'pdf' in ct or body[:4] == b'%PDF'
         if not is_pdf:
-            print(f"   ✗ [{idx}] {label}: response was {ct or '?'} ({len(post.content)} bytes), not PDF")
+            print(f"   ✗ [{idx}] {label}: response was {ct or '?'} ({len(body)} bytes), not PDF")
             continue
         fname = _filename_from_content_disposition(
             post.headers.get('Content-Disposition', ''),
@@ -9128,9 +9176,9 @@ def fetch_campo_exam_documents(output_dir: Optional[str] = None, dry_run: bool =
         fname = os.path.basename(fname).replace('/', '_').replace('\\', '_')
         out_path = os.path.join(output_dir, fname)
         with open(out_path, 'wb') as fh:
-            fh.write(post.content)
+            fh.write(body)
         saved.append(out_path)
-        print(f"   ✓ [{idx}] {label}  →  {fname} ({len(post.content):,} B)")
+        print(f"   ✓ [{idx}] {label}  →  {fname} ({len(body):,} B)")
 
     print(f"✅ Saved {len(saved)}/{len(reports)} PDF(s) to {output_dir}")
     return saved
@@ -9309,15 +9357,16 @@ def _download_enrollment_pdf(s: requests.Session, poll_url: str, download_href: 
         print(f"   ✗ [{idx}] {label}: refusing off-campo download host: {full_href}")
         return None
     try:
-        pdf_resp = s.get(full_href, timeout=120, allow_redirects=True,
+        pdf_resp = s.get(full_href, timeout=120, allow_redirects=True, stream=True,
                          headers={'Referer': poll_url})
-    except requests.RequestException as e:
+        body = _bounded_body(pdf_resp)
+    except (requests.RequestException, BodyTooLargeError) as e:
         print(f"   ✗ [{idx}] {label}: PDF GET failed ({e})")
         return None
     ct = (pdf_resp.headers.get('Content-Type') or '').lower()
-    is_pdf = 'pdf' in ct or pdf_resp.content[:4] == b'%PDF'
+    is_pdf = 'pdf' in ct or body[:4] == b'%PDF'
     if not is_pdf:
-        print(f"   ✗ [{idx}] {label}: download response was {ct or '?'} ({len(pdf_resp.content)} B), not PDF")
+        print(f"   ✗ [{idx}] {label}: download response was {ct or '?'} ({len(body)} B), not PDF")
         return None
     fname = _filename_from_content_disposition(
         pdf_resp.headers.get('Content-Disposition', ''),
@@ -9326,8 +9375,8 @@ def _download_enrollment_pdf(s: requests.Session, poll_url: str, download_href: 
     fname = os.path.basename(fname).replace('/', '_').replace('\\', '_')
     out_path = os.path.join(output_dir, fname)
     with open(out_path, 'wb') as fh:
-        fh.write(pdf_resp.content)
-    print(f"   ✓ [{idx}] {label}  →  {fname} ({len(pdf_resp.content):,} B)")
+        fh.write(body)
+    print(f"   ✓ [{idx}] {label}  →  {fname} ({len(body):,} B)")
     return out_path
 
 

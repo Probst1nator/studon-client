@@ -1304,3 +1304,59 @@ def test_download_never_writes_through_a_dangling_symlink(tmp_path, monkeypatch)
     assert not victim.exists()
     assert s._write_stream_limited(str(link), iter([b'x']), overwrite=True) is True
     assert not link.is_symlink() and link.read_bytes() == b'x' and not victim.exists()
+
+
+def test_broken_stream_deletes_the_partial_file(tmp_path, monkeypatch):
+    import requests
+    monkeypatch.setattr(s, 'MAX_DOWNLOAD_BYTES', 100)
+
+    def broken():
+        yield b'x' * 50
+        raise requests.exceptions.ChunkedEncodingError('reset')
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        s._write_stream_limited(str(tmp_path / 'b'), broken())
+    assert not (tmp_path / 'b').exists()
+
+
+def test_campo_pdf_and_test_image_bodies_are_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'MAX_DOWNLOAD_BYTES', 100)
+
+    class Big:
+        headers = {'Content-Type': 'application/pdf'}
+        status_code = 200
+
+        def iter_content(self, chunk_size=1):
+            yield b'%PDF' + b'x' * 60
+            yield b'x' * 60
+
+        def close(self):
+            pass
+
+    class Declared(Big):
+        headers = {'Content-Type': 'application/pdf', 'Content-Length': '101'}
+
+        def iter_content(self, chunk_size=1):
+            raise AssertionError('must not read')
+
+    for resp in (Big(), Declared()):
+        with pytest.raises(s.BodyTooLargeError):
+            s._bounded_body(resp)
+
+    class Sess:
+        def get(self, url, **kw):
+            return Big()
+
+    assert s._download_enrollment_pdf(Sess(), 'https://www.campo.fau.de/p',
+                                      '/qisserver/x', 'l', 0, str(tmp_path)) is None
+    assert list(tmp_path.iterdir()) == []
+
+    class Img(Big):
+        headers = {'content-type': 'image/png'}
+
+    class ImgSess:
+        def get(self, url, **kw):
+            return Img()
+
+    assert s._fetch_test_image(ImgSess(), 'https://www.studon.fau.de/studon/i.png',
+                               'https://www.studon.fau.de/studon/q') is None
