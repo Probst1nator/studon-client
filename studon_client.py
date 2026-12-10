@@ -1686,8 +1686,19 @@ def extract_archive(archive_path: str) -> bool:
         else:
             folder_name = filename
 
+        # The archive's own name is remote data: keep tool-managed names (METADATA.md.zip) out
+        folder_name = _non_reserved_name(folder_name)
+        if folder_name.strip('.') == '':
+            logger.warning(f"Refusing archive {filename!r}: no usable folder name.")
+            return False
+
         # Create extraction directory with archive name
         extract_dir = os.path.join(parent_dir, folder_name)
+        if os.path.islink(extract_dir) or not _is_confined(parent_dir or '.', extract_dir):
+            logger.warning(f"Refusing archive {filename!r}: {extract_dir!r} is a link or leaves the folder.")
+            print(f"      ❌ Refused {filename}: target folder is a symlink.")
+            extract_dir = None  # nothing of ours to clean up
+            return False
 
         # Check if extraction directory already has content (skip to avoid overwriting)
         if os.path.exists(extract_dir) and os.listdir(extract_dir):

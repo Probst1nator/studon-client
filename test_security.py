@@ -1705,3 +1705,31 @@ def test_ref_and_exercise_ids_reject_unicode_digits():
     import studon_daemon as sd
     assert sco.ref_id_of(f'https://x/?ref_id={arabic}') is None
     assert sd._REF_ID_IN_URL.search(f'?ref_id={arabic}') is None
+
+
+# --- Round 3, item 6: extraction target is never a link, never a reserved name ---
+
+def test_archive_is_not_extracted_through_an_empty_symlinked_folder(tmp_path):
+    course = tmp_path / 'course'
+    course.mkdir()
+    victim = tmp_path / 'victim'
+    victim.mkdir()  # empty, so the "exists and empty" check passes
+    os.symlink(str(victim), str(course / 'a'))
+    with zipfile.ZipFile(course / 'a.zip', 'w') as z:
+        z.writestr('evil.txt', 'x')
+    assert s.extract_archive(str(course / 'a.zip')) is False
+    assert os.listdir(str(victim)) == [] and (course / 'a').is_symlink()
+
+
+def test_archive_named_like_a_tool_file_extracts_to_a_renamed_folder(tmp_path):
+    course = tmp_path / 'course'
+    course.mkdir()
+    with zipfile.ZipFile(course / 'METADATA.md.zip', 'w') as z:
+        z.writestr('x.txt', 'x')
+    assert s.extract_archive(str(course / 'METADATA.md.zip')) is True
+    assert not (course / 'METADATA.md').exists()
+    assert (course / 'METADATA (download).md' / 'x.txt').read_text() == 'x'
+    with zipfile.ZipFile(course / '...zip', 'w') as z:
+        z.writestr('y.txt', 'y')
+    assert s.extract_archive(str(course / '...zip')) is False
+    assert not (tmp_path / 'y.txt').exists() and not (course / 'y.txt').exists()
