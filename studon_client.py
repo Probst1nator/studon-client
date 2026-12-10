@@ -814,12 +814,22 @@ def _url_host_matches(url: str, domain: str) -> bool:
     A real hostname check on the parsed URL — never a substring test. A
     substring test ('studon.fau.de' in url) is bypassed by hosts such as
     'studon.fau.de.attacker.com' or by 'attacker.com/?studon.fau.de'.
+    Only https URLs without userinfo, backslash, whitespace or control
+    characters pass.
     """
     if not isinstance(url, str):
         return False
+    # A backslash, whitespace or control character makes browsers and parsers read
+    # a different host than urlparse does ('https://evil.com\\@www.studon.fau.de/').
+    if any(c == '\\' or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
     try:
-        host = (urlparse(url).hostname or '').lower()
+        parsed = urlparse(url)
+        host = (parsed.hostname or '').lower()
     except (ValueError, AttributeError):
+        return False
+    # Every cookie-bearing request goes over https, and never to user@host.
+    if parsed.scheme != 'https' or '@' in parsed.netloc:
         return False
     domain = domain.lower().strip('.')
     return bool(host) and (host == domain or host.endswith('.' + domain))

@@ -44,11 +44,19 @@ def _is_campo_url(url: str) -> bool:
     """True only if *url*'s host is exactly campo.fau.de or a sub-domain.
 
     A real hostname check (never a substring test) so a crafted detail href in
-    the JSF response can't redirect a cookie-bearing GET to another host.
+    the JSF response can't redirect a cookie-bearing GET to another host. Only
+    https URLs without userinfo, backslash, whitespace or control characters pass.
     """
+    if not isinstance(url, str):
+        return False
+    if any(c == "\\" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
     try:
-        host = (urlparse(url).hostname or "").lower()
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
     except (ValueError, AttributeError):
+        return False
+    if parsed.scheme != "https" or "@" in parsed.netloc:
         return False
     return bool(host) and (host == CAMPO_HOST or host.endswith("." + CAMPO_HOST))
 

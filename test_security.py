@@ -963,3 +963,26 @@ def test_metadata_below_a_course_folder_is_not_a_course_root(tmp_path):
     found = s.find_all_metadata_files(str(tmp_path))
     assert [f[0] for f in found] == [str(course / 'METADATA.md')]
     assert [c.metadata_path for c in s._discover_tracked_courses(str(tmp_path))] == []
+
+
+# --- Host gates: https only, no backslash, whitespace, control character or userinfo ---
+
+def test_url_gates_reject_confusable_and_plain_http_urls():
+    import campo_search
+    bad = [
+        'https://evil.com\\@www.studon.fau.de/x',
+        'http://www.studon.fau.de/x',
+        'https://user@www.studon.fau.de/x',
+        'https://evil.com@www.studon.fau.de/x',
+        'https://www.studon.fau.de/x y',
+        'https://www.studon.fau.de/x\n',
+        'https://www.studon.fau.de/\x00x',
+    ]
+    for u in bad:
+        assert not s._url_host_matches(u, 'studon.fau.de'), u
+        assert not s._is_studon_url(u), u
+    assert s._url_host_matches('https://www.studon.fau.de/x?a=1', 'studon.fau.de')
+    for u in ['https://evil.com\\@www.campo.fau.de/x', 'http://www.campo.fau.de/x',
+              'https://u@www.campo.fau.de/x', 'https://www.campo.fau.de/a b']:
+        assert not campo_search._is_campo_url(u), u
+    assert campo_search._is_campo_url('https://www.campo.fau.de/qisserver/x')
