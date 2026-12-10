@@ -1456,6 +1456,26 @@ def _remove_links_in_tree(root: str) -> int:
     return removed
 
 
+def _clear_exec_bits_in_tree(root: str) -> int:
+    """Clear the execute bits of every regular file below *root*; returns how many changed.
+
+    Directories keep their bits (they need x to be entered). Links are never
+    followed and never changed.
+    """
+    changed = 0
+    for dirpath, _dirs, files in os.walk(root, followlinks=False):
+        for name in files:
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+                if stat_mod.S_ISREG(st.st_mode) and st.st_mode & 0o111:
+                    os.chmod(full, stat_mod.S_IMODE(st.st_mode) & ~0o111)
+                    changed += 1
+            except OSError as e:
+                logger.warning(f"Archive: could not clear exec bits on {full!r}: {e}")
+    return changed
+
+
 class BodyTooLargeError(ValueError):
     """A response body is larger than MAX_DOWNLOAD_BYTES."""
 
@@ -1550,6 +1570,8 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
                 f.write(chunk)
             else:
                 complete = True
+            if complete:
+                os.fchmod(f.fileno(), stat_mod.S_IMODE(os.fstat(f.fileno()).st_mode) & ~0o111)
         if complete:
             if overwrite:
                 os.replace(tmp, path)
@@ -1784,6 +1806,7 @@ def extract_archive(archive_path: str) -> bool:
                 _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
                 zip_ref.extractall(extract_dir)
             _remove_links_in_tree(extract_dir)
+            _clear_exec_bits_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
@@ -1792,6 +1815,7 @@ def extract_archive(archive_path: str) -> bool:
             with tarfile.open(archive_path, 'r:*') as tar_ref:
                 _safe_tar_extract(tar_ref, extract_dir)
             _remove_links_in_tree(extract_dir)
+            _clear_exec_bits_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
@@ -1826,6 +1850,7 @@ def extract_archive(archive_path: str) -> bool:
                     return False
                 archive.extractall(extract_dir)
             _remove_links_in_tree(extract_dir)
+            _clear_exec_bits_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 

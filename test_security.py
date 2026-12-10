@@ -1885,3 +1885,49 @@ def test_zip_eocd_info_ignores_a_decoy_locator_in_the_comment(tmp_path):
     loc = b'PK\x06\x07' + struct.pack('<IQI', 0, 0, 1)
     (tmp_path / 'r.zip').write_bytes(z64 + loc + eocd)
     assert s._zip_eocd_info(str(tmp_path / 'r.zip'))[0] == 7
+
+
+# --- Round 4, item 5: extracted files and downloads are never executable ---
+
+def _x_bits(path):
+    return os.stat(path).st_mode & 0o111
+
+
+def test_extracted_zip_and_tar_files_lose_exec_bits_directories_keep_theirs(tmp_path):
+    course = tmp_path / 'course'
+    course.mkdir()
+    with zipfile.ZipFile(course / 'z.zip', 'w') as z:
+        info = zipfile.ZipInfo('sub/run.sh')
+        info.external_attr = 0o755 << 16
+        z.writestr(info, '#!/bin/sh\n')
+    assert s.extract_archive(str(course / 'z.zip')) is True
+    assert _x_bits(course / 'z' / 'sub' / 'run.sh') == 0
+    assert _x_bits(course / 'z' / 'sub') != 0
+    data = io.BytesIO(b'#!/bin/sh\n')
+    with tarfile.open(course / 't.tar', 'w') as t:
+        ti = tarfile.TarInfo('run.sh')
+        ti.size = len(data.getvalue())
+        ti.mode = 0o755
+        t.addfile(ti, data)
+    assert s.extract_archive(str(course / 't.tar')) is True
+    assert _x_bits(course / 't' / 'run.sh') == 0
+
+
+def test_clear_exec_bits_does_not_follow_links(tmp_path):
+    target = tmp_path / 'target'
+    target.write_text('x')
+    os.chmod(target, 0o755)
+    tree = tmp_path / 'tree'
+    tree.mkdir()
+    os.symlink(str(target), str(tree / 'l'))
+    s._clear_exec_bits_in_tree(str(tree))
+    assert _x_bits(target) != 0
+
+
+def test_download_is_never_executable(tmp_path):
+    old = os.umask(0)
+    try:
+        assert s._write_stream_limited(str(tmp_path / 'f.bin'), [b'abc']) is True
+    finally:
+        os.umask(old)
+    assert _x_bits(tmp_path / 'f.bin') == 0
