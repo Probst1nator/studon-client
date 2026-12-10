@@ -6381,10 +6381,17 @@ def _load_feedback_state() -> dict:
     try:
         with open(FEEDBACK_STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            data.setdefault("processed_message_ids", [])
-            data.setdefault("queue", [])
-            data["queue"] = _drop_invalid_feedback_entries(data["queue"])
-            return data
+        if not isinstance(data, dict):
+            logger.warning("Feedback state file is not a JSON object; starting fresh.")
+            return {"processed_message_ids": [], "queue": []}
+        if not isinstance(data.get("processed_message_ids"), list):
+            if "processed_message_ids" in data:
+                logger.warning("Feedback state: processed_message_ids is not a list; reset.")
+            data["processed_message_ids"] = []
+        if not isinstance(data.get("queue"), list) and "queue" in data:
+            logger.warning("Feedback state: queue is not a list; reset.")
+        data["queue"] = _drop_invalid_feedback_entries(data.get("queue"))
+        return data
     except (json.JSONDecodeError, OSError) as e:
         logger.warning(f"Could not read feedback state file ({e}); starting fresh.")
         return {"processed_message_ids": [], "queue": []}

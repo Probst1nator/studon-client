@@ -2138,3 +2138,15 @@ def test_course_folder_leading_dots_are_replaced(tmp_path):
     assert s._course_folder_path(str(tmp_path), '.hidden course', '5') == str(
         tmp_path / '_hidden course')
     assert s._course_folder_path(str(tmp_path), '.x', '5') == str(tmp_path / '_x')
+
+
+# --- Round 5, item 4: a malformed feedback state file is treated as empty ---
+
+@pytest.mark.parametrize('content', ['[]', '"text"', '5', 'null',
+                                     '{"queue": {"a": 1}, "processed_message_ids": 7}',
+                                     '{"queue": "x"}', '{"queue": [1, null, []]}'])
+def test_load_feedback_state_survives_malformed_json(tmp_path, monkeypatch, content):
+    f = tmp_path / 'state.json'
+    f.write_text(content)
+    monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(f))
+    assert s._load_feedback_state() == {'processed_message_ids': [], 'queue': []}
