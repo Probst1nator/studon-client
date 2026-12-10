@@ -1721,7 +1721,7 @@ _ZIP_MIN_CD_ENTRY = 46  # bytes of one central-directory header without name, ex
 def _zip_eocd_info(path: str) -> Optional[Tuple[int, int, int]]:
     """(declared entry count, central-directory size in bytes) from a zip's end record.
 
-    Reads the EOCD (and the zip64 EOCD if a field is saturated) from the last
+    Reads the EOCD (and the zip64 record whenever a locator sits right before it) from the last
     64 KiB, before zipfile parses anything, choosing the record the way zipfile does.
     Returns None when no record is found. Raises ValueError or struct.error
     for a record that is cut short.
@@ -1747,21 +1747,38 @@ def _zip_eocd_info(path: str) -> Optional[Tuple[int, int, int]]:
         total = struct.unpack('<H', tail[pos + 10:pos + 12])[0]
         cd_size = struct.unpack('<I', tail[pos + 12:pos + 16])[0]
         eocd_abs = tail_start + pos
-        if total != 0xFFFF and cd_size != 0xFFFFFFFF:
+        # Like zipfile._EndRecData64 (the same in Python 3.12.13 and 3.12.16): a zip64
+        # locator exactly 20 bytes before the end record is used whether or not a field
+        # of the end record is saturated, and its record replaces the count and size.
+        loc = eocd_abs - 20
+        if loc < 0:
             return total, cd_size, eocd_abs
-        # Like zipfile: the locator sits exactly 20 bytes before the end record.
-        # A locator-looking string anywhere else (a comment) is not read.
-        loc = pos - 20
-        if loc < 0 or tail[loc:loc + 4] != b'PK\x06\x07':
+        fh.seek(loc)
+        loc_data = fh.read(20)
+        if len(loc_data) != 20:
+            raise ValueError("cannot read the zip64 locator")
+        if loc_data[:4] != b'PK\x06\x07':
             return total, cd_size, eocd_abs
-        z64_offset = struct.unpack('<Q', tail[loc + 8:loc + 16])[0]
-        fh.seek(z64_offset)
+        _sig, diskno, reloff, disks = struct.unpack('<4sIQI', loc_data)
+        if diskno != 0 or disks > 1:
+            raise ValueError("zip spans several disks")
+        offset = loc - 56
+        if reloff > offset:
+            raise ValueError("corrupt zip64 locator")
+        extrasz = offset - reloff
+        fh.seek(reloff)
         rec = fh.read(56)
-        if len(rec) < 56 or rec[:4] != b'PK\x06\x06':
-            return total, cd_size, eocd_abs
-        # zipfile places the directory right before the zip64 end record.
-        return (struct.unpack('<Q', rec[32:40])[0], struct.unpack('<Q', rec[40:48])[0],
-                tail_start + loc - 56)
+        if not rec.startswith(b'PK\x06\x06') and reloff != offset:
+            # prepended data: zipfile then takes the record right before the locator
+            fh.seek(offset)
+            extrasz = 0
+            rec = fh.read(56)
+        if len(rec) != 56 or not rec.startswith(b'PK\x06\x06'):
+            raise ValueError("zip64 end record not found")
+        (_s, sz, _cv, _rv, _d1, _d2, _n1, count64, size64, off64) = struct.unpack('<4sQHHIIQQQQ', rec)
+        if off64 + size64 != reloff or sz + 12 != 56 + extrasz:
+            raise ValueError("corrupt zip64 end record")
+        return count64, size64, offset - extrasz
 
 
 def _zip_declared_entries(path: str) -> Optional[int]:

@@ -2373,3 +2373,47 @@ def test_course_sync_neutralises_a_bare_layout_in_the_course_tree(tmp_path, monk
     r = _git_status(repo, tmp_path)
     assert r.returncode != 0 and 'not a git repository' in r.stderr
     assert not marker.exists()
+
+
+# --- Round 6: zip64 record behind an unsaturated end record -------------------------
+
+def _zip_with_unsaturated_zip64(path, n):
+    """n directory entries; the end record says 1 entry, a zip64 record before it says n."""
+    import struct
+    lh = struct.pack('<4sHHHHHIIIHH', b'PK\x03\x04', 20, 0, 0, 0, 0, 0, 0, 0, 1, 0) + b'a'
+    ce = struct.pack('<4sHHHHHHIIIHHHHHII', b'PK\x01\x02', 20, 20, 0, 0, 0, 0, 0, 0, 0,
+                     1, 0, 0, 0, 0, 0, 0) + b'a'
+    cd = ce * n
+    z64 = struct.pack('<4sQHHIIQQQQ', b'PK\x06\x06', 44, 45, 45, 0, 0, n, n, len(cd), len(lh))
+    loc = struct.pack('<4sIQI', b'PK\x06\x07', 0, len(lh) + len(cd), 1)
+    eocd = b'PK\x05\x06' + struct.pack('<HHHHIIH', 0, 0, 1, 1, 47, len(lh), 0)
+    path.write_bytes(lh + cd + z64 + loc + eocd)
+
+
+def test_zip64_record_is_used_when_the_end_record_is_not_saturated(tmp_path):
+    p = tmp_path / 'bomb.zip'
+    _zip_with_unsaturated_zip64(p, s.MAX_ARCHIVE_MEMBERS + 5)
+    assert s._zip_declared_entries(str(p)) == s.MAX_ARCHIVE_MEMBERS + 5
+    with pytest.raises(s.ArchiveLimitError):
+        s._check_zip_directory(str(p), 'bomb.zip')
+    assert s.extract_archive(str(p)) is False
+    assert not (tmp_path / 'bomb').exists()
+
+
+def test_zip64_count_matches_what_zipfile_reads(tmp_path):
+    p = tmp_path / 'ok.zip'
+    _zip_with_unsaturated_zip64(p, 7)
+    with zipfile.ZipFile(p) as z:
+        assert len(z.infolist()) == 7
+    assert s._zip_declared_entries(str(p)) == 7
+    s._check_zip_directory(str(p), 'ok.zip')
+
+
+def test_zip64_locator_with_a_wrong_record_is_refused(tmp_path):
+    p = tmp_path / 'bad.zip'
+    _zip_with_unsaturated_zip64(p, 3)
+    data = bytearray(p.read_bytes())
+    data[data.rfind(b'PK\x06\x06') + 5] ^= 0xFF  # record size field
+    p.write_bytes(bytes(data))
+    with pytest.raises(s.ArchiveLimitError):
+        s._check_zip_directory(str(p), 'bad.zip')
