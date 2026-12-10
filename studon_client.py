@@ -3615,6 +3615,31 @@ def _stop_tray() -> None:
     _tray_proc = None
 
 
+_SESSION_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE",
+                     "XDG_CURRENT_DESKTOP")
+
+
+def _graphical_session_env() -> dict:
+    """Display variables of the logged-in desktop session, from the systemd user manager.
+
+    The @reboot cron daemon starts before the login and has only DISPLAY=:0, which
+    GTK cannot open without XAUTHORITY (it aborts with SIGABRT). Plasma exports
+    WAYLAND_DISPLAY and XAUTHORITY into the user manager at login, so the daemon
+    reads them at each tray launch. Empty dict when nothing is there yet.
+    """
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return {}
+    env = {}
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in _SESSION_ENV_KEYS and value:
+            env[key] = value
+    return env
+
+
 def _launch_tray(login_url: Optional[str] = None) -> None:
     """Start (or restart) the persistent AppIndicator tray helper — idempotent.
 
@@ -3629,6 +3654,10 @@ def _launch_tray(login_url: Optional[str] = None) -> None:
         return  # the user closed it — do not bring it back
     if not _has_display() or not _system_python_has_appindicator():
         return
+    env = _notify_env()
+    env.update(_graphical_session_env())
+    if not (env.get("WAYLAND_DISPLAY") or env.get("XAUTHORITY")):
+        return  # no desktop login yet: GTK would abort; the daemon retries later
     if not _ensure_tray_script():
         return
     # Descriptive fields only: forcing state="idle" here would wipe a live
@@ -3646,7 +3675,6 @@ def _launch_tray(login_url: Optional[str] = None) -> None:
         fields["state"] = "idle"
     _write_tray_status(**fields)
     try:
-        env = _notify_env()
         env.pop("PYTHONPATH", None)
         env.pop("VIRTUAL_ENV", None)
         _tray_proc = subprocess.Popen(
