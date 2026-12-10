@@ -1360,3 +1360,35 @@ def test_campo_pdf_and_test_image_bodies_are_capped(tmp_path, monkeypatch):
 
     assert s._fetch_test_image(ImgSess(), 'https://www.studon.fau.de/studon/i.png',
                                'https://www.studon.fau.de/studon/q') is None
+
+
+def test_archive_member_count_is_checked_before_the_member_list_is_built(tmp_path, monkeypatch):
+    import struct
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 3)
+    # tar: reading stops one past the limit, getmembers() is never needed to refuse it
+    tp = tmp_path / 'many.tar'
+    with tarfile.open(tp, 'w') as t:
+        for i in range(10):
+            t.addfile(tarfile.TarInfo(f'f{i}'))
+    with tarfile.open(tp) as tr:
+        reads = []
+        orig = tr.next
+        tr.next = lambda: reads.append(1) or orig()
+        with pytest.raises(s.ArchiveLimitError):
+            s._safe_tar_extract(tr, str(tmp_path / 'out'))
+        assert len(reads) == 4
+    # zip: the end-of-central-directory count is read before zipfile parses the directory
+    zp = tmp_path / 'many.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        for i in range(5):
+            z.writestr(f'f{i}', 'x')
+    assert s._zip_declared_entries(str(zp)) == 5
+    # zip64: count 0xFFFF in the EOCD, real count in the zip64 record
+    z64 = b'PK\x06\x06' + struct.pack('<QHHIIQQQQ', 44, 45, 45, 0, 0, 10 ** 7, 10 ** 7, 0, 0)
+    loc = b'PK\x06\x07' + struct.pack('<IQI', 0, 0, 1)
+    eocd = b'PK\x05\x06' + struct.pack('<HHHHIIH', 0, 0, 0xFFFF, 0xFFFF, 0, 0, 0)
+    (tmp_path / 'z64.zip').write_bytes(z64 + loc + eocd)
+    assert s._zip_declared_entries(str(tmp_path / 'z64.zip')) == 10 ** 7
+    assert s.extract_archive(str(tmp_path / 'z64.zip')) is False
+    assert not (tmp_path / 'z64').exists()
+    assert s._zip_declared_entries(str(tmp_path / 'many.tar')) is None

@@ -1340,6 +1340,41 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
     return False
 
 
+def _zip_declared_entries(path: str) -> Optional[int]:
+    """Entry count from a zip's end-of-central-directory record, before zipfile parses it.
+
+    zipfile builds one ZipInfo per entry when it opens the file, so a zip64
+    archive declaring millions of entries costs memory before any limit check.
+    Reads the EOCD (and the zip64 EOCD if the count is 0xFFFF) from the last
+    64 KiB. Returns None when no record is found; zipfile then reports the error.
+    """
+    import struct
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            tail_start = max(0, size - 65536 - 22)
+            fh.seek(tail_start)
+            tail = fh.read()
+            pos = tail.rfind(b'PK\x05\x06')
+            if pos < 0 or len(tail) < pos + 22:
+                return None
+            total = struct.unpack('<H', tail[pos + 10:pos + 12])[0]
+            if total != 0xFFFF:
+                return total
+            loc = tail.rfind(b'PK\x06\x07', 0, pos)
+            if loc < 0 or len(tail) < loc + 20:
+                return total
+            z64_offset = struct.unpack('<Q', tail[loc + 8:loc + 16])[0]
+            fh.seek(z64_offset)
+            rec = fh.read(56)
+            if len(rec) < 56 or rec[:4] != b'PK\x06\x06':
+                return total
+            return struct.unpack('<Q', rec[32:40])[0]
+    except (OSError, struct.error):
+        return None
+
+
 def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
     """Extract a tar archive without escaping *extract_dir*.
 
@@ -1349,9 +1384,17 @@ def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
     and the stdlib 'data' filter is applied as a second layer when available.
     """
     safe_members = []
+    # Count while reading headers and stop past the limit, so a tar with
+    # millions of members never builds its full member list.
+    count, total = 0, 0
+    while True:
+        m = tar_ref.next()
+        if m is None:
+            break
+        count += 1
+        total += max(m.size, 0)
+        _check_archive_limits(count, total, 'tar archive')
     all_members = tar_ref.getmembers()
-    _check_archive_limits(len(all_members), sum(max(m.size, 0) for m in all_members),
-                          'tar archive')
     for m in all_members:
         if m.issym() or m.islnk():
             logger.warning(f"Archive: dropping link member {m.name!r} from tar.")
@@ -1423,6 +1466,9 @@ def extract_archive(archive_path: str) -> bool:
 
         if archive_path.endswith('.zip'):
             print(f"      📦 Extracting ZIP: {filename}")
+            declared = _zip_declared_entries(archive_path)
+            if declared is not None:
+                _check_archive_limits(declared, 0, filename)
             with zipfile.ZipFile(archive_path, 'r') as zip_ref:
                 unsafe = [n for n in zip_ref.namelist()
                           if not _is_safe_archive_member(n, extract_dir)]
