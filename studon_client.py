@@ -1139,24 +1139,15 @@ def _rename_reserved_in_tree(root: str) -> int:
 
 
 def _neutralise_git_dirs(root: str) -> int:
-    """Rename the HEAD file of every folder git would take for a repository; returns how many.
+    """Rename every file named HEAD below *root*; returns how many.
 
-    git treats a folder with a HEAD file plus an objects or refs folder as a (bare)
-    repository, whatever the folder is called, and runs the hooks and commands
-    of its config. A plain StudOn folder tree can have that layout too. HEAD is matched
-    case-insensitively and is renamed to 'HEAD (download)'; links are never followed.
+    git takes a folder for a repository when it holds a HEAD file, whatever the
+    folder is called, and finds objects and refs either next to it or through a
+    commondir file. Without a HEAD file no folder is a repository, so every HEAD
+    (any case) is renamed to 'HEAD (download)'. Links are never followed.
     """
     renamed = 0
     for dirpath, dirs, files in os.walk(root, followlinks=False):
-        real_dirs = set()
-        for d in dirs:
-            try:
-                if stat_mod.S_ISDIR(os.lstat(os.path.join(dirpath, d)).st_mode):
-                    real_dirs.add(d.lower())
-            except OSError:
-                pass
-        if not real_dirs & {'objects', 'refs'}:
-            continue
         for fn in files:
             if fn.lower() != 'head':
                 continue
@@ -1958,11 +1949,11 @@ def _clean_staged_tree(root: str, name: str) -> None:
 
 
 def _copy_tree_exclusive(src: str, dst: str) -> None:
-    """Copy *src* to the new folder *dst*: real folders and files only, never through a link.
+    """Copy *src* into the empty folder *dst*, which the caller has just created.
 
-    Files are created with the exclusive writer (no overwrite, no link followed, no exec bits).
+    Real folders and files only, never through a link. Files are created with the
+    exclusive writer (no overwrite, no link followed, no exec bits).
     """
-    os.mkdir(dst)
     for dirpath, dirs, files in os.walk(src, followlinks=False):
         rel = os.path.relpath(dirpath, src)
         out = dst if rel == '.' else os.path.join(dst, rel)
@@ -1997,6 +1988,9 @@ def _move_staged_tree(staged: str, target: str, parent_dir: str) -> None:
     except OSError as e:
         if e.errno != errno.EXDEV:
             raise
+        # Create the target here, so the cleanup below only ever removes a
+        # folder this call made; a folder that appeared meanwhile raises first.
+        os.mkdir(target, 0o777 & ~umask)
         try:
             _copy_tree_exclusive(staged, target)
         except BaseException:

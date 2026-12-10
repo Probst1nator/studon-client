@@ -2277,6 +2277,22 @@ def test_exdev_falls_back_to_a_copy(tmp_path, monkeypatch):
     assert os.listdir(s._staging_base()) == []
 
 
+def test_copy_fallback_never_removes_a_folder_that_appeared_meanwhile(tmp_path, monkeypatch):
+    import errno
+    staged = tmp_path / 'st'
+    (staged / 'd').mkdir(parents=True)
+    (staged / 'd' / 'f.txt').write_text('new')
+    target = tmp_path / 'out'
+    def exdev_after_peer(*a, **k):
+        target.mkdir()
+        (target / 'peer.txt').write_text('keep')
+        raise OSError(errno.EXDEV, 'cross-device')
+    monkeypatch.setattr(s.os, 'rename', exdev_after_peer)
+    with pytest.raises(FileExistsError):
+        s._move_staged_tree(str(staged), str(target), str(tmp_path))
+    assert (target / 'peer.txt').read_text() == 'keep'
+
+
 def test_move_refuses_a_target_with_content(tmp_path):
     staged = tmp_path / 'st'
     staged.mkdir()
@@ -2329,7 +2345,7 @@ def test_zip_with_bare_git_layout_is_not_a_repository(tmp_path, monkeypatch):
     assert not marker.exists()
 
 
-def test_neutralise_git_dirs_matches_case_insensitively_and_needs_objects_or_refs(tmp_path):
+def test_neutralise_git_dirs_renames_every_head_file(tmp_path):
     a = tmp_path / 'a'
     (a / 'Refs').mkdir(parents=True)
     (a / 'head').write_text('x')
@@ -2338,9 +2354,15 @@ def test_neutralise_git_dirs_matches_case_insensitively_and_needs_objects_or_ref
     (b / 'HEAD').write_text('plain file next to nothing')
     (tmp_path / 'c' / 'objects').mkdir(parents=True)
     (tmp_path / 'c' / 'HEAD').mkdir()   # a folder named HEAD is not the file git reads
-    assert s._neutralise_git_dirs(str(tmp_path)) == 1
+    # a HEAD with objects and refs reached through a commondir file is renamed too
+    (tmp_path / 'd').mkdir()
+    (tmp_path / 'd' / 'HEAD').write_text('ref: refs/heads/main')
+    (tmp_path / 'd' / 'commondir').write_text('../c')
+    assert s._neutralise_git_dirs(str(tmp_path)) == 3
     assert (a / 'HEAD (download)').exists() and not (a / 'head').exists()
-    assert (b / 'HEAD').exists()
+    assert (b / 'HEAD (download)').exists() and not (b / 'HEAD').exists()
+    assert (tmp_path / 'd' / 'HEAD (download)').exists()
+    assert (tmp_path / 'c' / 'HEAD').is_dir()
 
 
 def test_neutralise_git_dirs_does_not_follow_links(tmp_path):
