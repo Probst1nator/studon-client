@@ -1237,3 +1237,31 @@ def test_reserved_rename_in_tree_does_not_overwrite(tmp_path):
     assert (tmp_path / 'METADATA (download).md').read_text() == 'old'
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         'METADATA (download) 2.md', 'METADATA (download).md']
+
+
+def test_failed_extraction_removes_the_fresh_folder(tmp_path):
+    course = tmp_path / 'Course'
+    course.mkdir()
+    (course / 'METADATA.md').write_text('keep')
+    zp = course / 'blatt.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        z.writestr('METADATA.md', 'planted')
+        z.writestr('zz.txt', 'A' * 100)
+    data = bytearray(zp.read_bytes())
+    data[data.rfind(b'A' * 100)] = ord('B')  # bad CRC on the last member
+    zp.write_bytes(bytes(data))
+    assert s.extract_archive(str(zp)) is False
+    assert not (course / 'blatt').exists()
+    assert (course / 'METADATA.md').read_text() == 'keep'
+
+
+def test_failed_extraction_keeps_a_folder_that_already_existed(tmp_path):
+    zp = tmp_path / 'blatt.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        z.writestr('zz.txt', 'A' * 100)
+    data = bytearray(zp.read_bytes())
+    data[data.rfind(b'A' * 100)] = ord('B')
+    zp.write_bytes(bytes(data))
+    (tmp_path / 'blatt').mkdir()  # empty, existed before
+    assert s.extract_archive(str(zp)) is False
+    assert (tmp_path / 'blatt').is_dir()

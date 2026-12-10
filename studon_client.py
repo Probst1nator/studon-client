@@ -1319,12 +1319,31 @@ def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
         tar_ref.extractall(extract_dir, members=safe_members)
 
 
+def _remove_failed_extract_dir(extract_dir, created_here: bool, parent_dir: str = '') -> None:
+    """Delete the folder a failed extraction created, nothing else.
+
+    Only a folder that did not exist before this extraction, is a real directory
+    (not a link) and is not the archive's own folder is removed.
+    """
+    if not extract_dir or not created_here:
+        return
+    if os.path.islink(extract_dir) or not os.path.isdir(extract_dir):
+        return
+    if os.path.abspath(extract_dir) == os.path.abspath(parent_dir or os.sep):
+        return
+    shutil.rmtree(extract_dir, ignore_errors=True)
+
+
 def extract_archive(archive_path: str) -> bool:
     """
     Extracts a single archive file (.zip, .tar, .tar.gz, .tar.bz2, .7z).
     Creates a folder named after the archive file (without extension) and extracts into it.
     Returns True if extraction was successful, False otherwise.
+    A target folder created for this archive is removed again when extraction fails.
     """
+    extract_dir = None
+    parent_dir = ''
+    created_here = False
     try:
         parent_dir = os.path.dirname(archive_path)
         filename = os.path.basename(archive_path)
@@ -1349,6 +1368,7 @@ def extract_archive(archive_path: str) -> bool:
             logger.debug(f"      ⏭️  Skipped extraction (folder already exists): {filename}")
             return False  # Not an error, just already extracted
 
+        created_here = not os.path.lexists(extract_dir)
         os.makedirs(extract_dir, exist_ok=True)
 
         if archive_path.endswith('.zip'):
@@ -1399,13 +1419,11 @@ def extract_archive(archive_path: str) -> bool:
     except ArchiveLimitError as e:
         logger.warning(f"Refusing archive: {e}")
         print(f"      ❌ Refused archive over the size or member limit: {e}")
-        try:
-            os.rmdir(extract_dir)  # only succeeds while empty
-        except OSError:
-            pass
+        _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
         return False
     except Exception as e:
         print(f"      ❌ Error extracting {archive_path}: {e}")
+        _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
         return False
 
 def extract_all_archives(root_path: str) -> int:
