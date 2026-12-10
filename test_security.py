@@ -1799,13 +1799,14 @@ def test_course_folder_path_is_direct_child_only(tmp_path):
     assert s._course_folder_path(root, '../x/y') is None
     assert os.path.dirname(s._course_folder_path(root, 'a/b')) == root
     os.symlink(str(tmp_path / 'elsewhere'), str(tmp_path / 'Link'))
-    assert s._course_folder_path(root, 'Link') is None
+    # a link at that name is never used: the course gets its own real folder next to it
+    assert s._course_folder_path(root, 'Link') == os.path.join(root, 'Link (Kurs)')
 
 
 # --- Round 4, item 2: a course never takes a name kept at the download root ---
 
 @pytest.mark.parametrize('title', ['Bescheinigungen', 'feedback', 'TESTS', 'Modulplan',
-                                   'Modulplan.md', 'Belegungen', '.studon_x', 'timetable_SS26'])
+                                   'Modulplan.md', 'Belegungen', 'timetable_SS26'])
 def test_course_folder_path_suffixes_names_kept_at_the_root(tmp_path, title):
     path = s._course_folder_path(str(tmp_path), title)
     assert path == os.path.join(str(tmp_path), s.clean_filename(title) + ' (Kurs)')
@@ -2090,3 +2091,50 @@ def test_crawler_folder_named_dot_git_is_created_under_a_safe_name(tmp_path):
     page = _folder_page().replace('Week 1', '.git')
     s.discover_items_recursive(start, str(tmp_path / 'C'), _FakeSession({start: page}), [])
     assert [p.name for p in (tmp_path / 'C').iterdir()] == ['_git (download)']
+
+
+# --- Round 5, item 3: a course folder never takes a name that exists at the root ---
+
+def _tracked(folder, ref_id):
+    folder.mkdir()
+    (folder / 'METADATA.md').write_text(
+        f'---\ncourse_title: x\nsource_url: https://www.studon.fau.de/studon/goto.php?target=crs_{ref_id}\n---\n')
+
+
+def test_course_folder_existing_name_without_metadata_gets_the_suffix(tmp_path):
+    (tmp_path / 'Physik').mkdir()
+    assert s._course_folder_path(str(tmp_path), 'physik', '5') == str(tmp_path / 'physik (Kurs)')
+
+
+def test_course_folder_existing_file_name_gets_the_suffix(tmp_path):
+    (tmp_path / 'Notizen').write_text('x')
+    assert s._course_folder_path(str(tmp_path), 'Notizen', '5') == str(tmp_path / 'Notizen (Kurs)')
+
+
+def test_course_folder_own_folder_is_kept_case_insensitively(tmp_path):
+    _tracked(tmp_path / 'Physik', 5)
+    assert s._course_folder_path(str(tmp_path), 'PHYSIK', '5') == str(tmp_path / 'Physik')
+
+
+def test_course_folder_other_courses_folder_gets_the_suffix(tmp_path):
+    _tracked(tmp_path / 'Physik', 5)
+    assert s._course_folder_path(str(tmp_path), 'Physik', '6') == str(tmp_path / 'Physik (Kurs)')
+
+
+def test_course_folder_suffix_collision_adds_the_ref_id(tmp_path):
+    _tracked(tmp_path / 'Physik', 5)
+    _tracked(tmp_path / 'Physik (Kurs)', 6)
+    assert (s._course_folder_path(str(tmp_path), 'Physik', '7')
+            == str(tmp_path / 'Physik (Kurs 7)'))
+    assert s._course_folder_path(str(tmp_path), 'Physik', '6') == str(tmp_path / 'Physik (Kurs)')
+
+
+def test_course_folder_kept_name_that_does_not_exist_yet_gets_the_suffix(tmp_path):
+    assert s._course_folder_path(str(tmp_path), 'Bescheinigungen', '5') == str(
+        tmp_path / 'Bescheinigungen (Kurs)')
+
+
+def test_course_folder_leading_dots_are_replaced(tmp_path):
+    assert s._course_folder_path(str(tmp_path), '.hidden course', '5') == str(
+        tmp_path / '_hidden course')
+    assert s._course_folder_path(str(tmp_path), '.x', '5') == str(tmp_path / '_x')

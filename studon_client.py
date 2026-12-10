@@ -1404,21 +1404,72 @@ def _is_root_kept_name(name: str) -> bool:
             or low.startswith('timetable_') or bool(_PART_FILE_RE.match(name.strip())))
 
 
-def _course_folder_path(root: str, title: str) -> Optional[str]:
+def _course_ref_id(url: str) -> Optional[str]:
+    """The ref_id of a course link (`ref_id=N` or `target=crs_N`)."""
+    from studon_courses import ref_id_of
+    return ref_id_of(url)
+
+
+def _folder_ref_id(folder: str) -> Optional[str]:
+    """The StudOn ref_id recorded in *folder*/METADATA.md, or None."""
+    from studon_courses import ref_id_of
+    meta = os.path.join(folder, 'METADATA.md')
+    if os.path.islink(folder) or os.path.islink(meta) or not os.path.isfile(meta):
+        return None
+    try:
+        data = CourseMetadata.from_yaml_markdown(meta)
+    except Exception:
+        return None
+    return ref_id_of(data.source_url) if data and data.source_url else None
+
+
+def _course_folder_path(root: str, title: str, ref_id: Optional[str] = None) -> Optional[str]:
     """Path of the course folder for *title* as a direct child of *root*, or None.
 
-    The title goes through clean_filename first. The result must be a single
-    path component below *root* and must not pass through a symlink. A title that
-    equals a name kept at the root gets the suffix ' (Kurs)', unless that folder
-    is already a tracked course (it has a METADATA.md): tracked folders keep their names.
+    The title goes through clean_filename first, a name that steers tools is renamed
+    and leading dots become underscores. The result must be a single path component
+    below *root* and must not pass through a symlink.
+
+    A name that already exists at the root (case-insensitive) is used only when that
+    folder is this course's own: its METADATA.md records the same *ref_id* (without a
+    *ref_id*, any folder with a METADATA.md counts as the course's own). Otherwise the
+    name gets ' (Kurs)', and ' (Kurs <ref_id>)' when that exists too. Names the tool
+    keeps at the root get the suffix even when they do not exist yet.
     """
     name = clean_filename(title or '')
     if not name or name.startswith('..'):
         return None
     if _is_steering_name(name):
         name = _non_reserved_name(name)
-    if _is_root_kept_name(name) and not os.path.isfile(os.path.join(root, name, 'METADATA.md')):
+    if name.startswith('.'):
+        name = '_' + name.lstrip('.')
+    try:
+        existing = {e.lower(): e for e in os.listdir(root)}
+    except OSError:
+        existing = {}
+
+    def _own(entry: str) -> bool:
+        folder = os.path.join(root, entry)
+        if ref_id is None:
+            return os.path.isfile(os.path.join(folder, 'METADATA.md'))
+        return _folder_ref_id(folder) == str(ref_id)
+
+    hit = existing.get(name.lower())
+    if hit is not None and _own(hit):
+        name = hit
+    elif hit is not None or _is_root_kept_name(name):
         name += COURSE_FOLDER_SUFFIX
+        hit = existing.get(name.lower())
+        if hit is not None:
+            if _own(hit):
+                name = hit
+            elif ref_id:
+                name = f"{name[:-1]} {ref_id})"
+                hit = existing.get(name.lower())
+                if hit is not None and _own(hit):
+                    name = hit
+            else:
+                return None
     path = os.path.join(root, name)
     try:
         if len(_confined_parts(root, path)) != 1:
@@ -2776,7 +2827,7 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
     os.makedirs(root_folder, exist_ok=True)
 
     if course_title and create_course_subfolder:
-        course_folder = _course_folder_path(root_folder, course_title)
+        course_folder = _course_folder_path(root_folder, course_title, _course_ref_id(start_url))
         if course_folder is None:
             print(f"❌ Course title {course_title!r} is not usable as a folder name. Nothing fetched.")
             return 0, 0, []
@@ -5486,7 +5537,7 @@ def run_discover_from_timetable(debug: bool = False) -> None:
         except BotCheckError:
             course_title = None
         if course_title:
-            folder = _course_folder_path(DOWNLOAD_FOLDER, course_title)
+            folder = _course_folder_path(DOWNLOAD_FOLDER, course_title, _course_ref_id(final_url))
             meta_path = os.path.join(folder, "METADATA.md") if folder else ""
             if meta_path and os.path.exists(meta_path):
                 _add_timetable_title_to_course(meta_path, title)
@@ -9344,13 +9395,13 @@ def run_add_courses(targets: List[str], fetch: bool = True) -> None:
         if not course_title:
             print(f"❌ {ref_id}: could not read the course title.")
             continue
-        folder = _course_folder_path(DOWNLOAD_FOLDER, course_title)
+        folder = _course_folder_path(DOWNLOAD_FOLDER, course_title, ref_id)
         if folder is None:
             print(f"❌ {ref_id}: the course title is not usable as a folder name.")
             continue
         metadata_path = os.path.join(folder, 'METADATA.md')
         if os.path.exists(metadata_path):
-            print(f"⚠️  {ref_id}: the folder '{course_title}' already belongs to another course. Skipped.")
+            print(f"⚠️  {ref_id}: the folder '{course_title}' is already tracked. Skipped.")
             continue
         os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
         update_course_metadata(metadata_path, course_title, source_url, [])
