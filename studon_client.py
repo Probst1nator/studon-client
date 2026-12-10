@@ -1081,7 +1081,8 @@ _RESERVED_PREFIXES = ('.studon_', '.metadata-', '.timetable_', '.belegungen_')
 def _is_reserved_name(name: str) -> bool:
     """True if *name* is a file the tool manages itself (case-insensitive)."""
     low = name.strip().lower()
-    return low in _RESERVED_NAMES or low.startswith(_RESERVED_PREFIXES)
+    return (low in _RESERVED_NAMES or low.startswith(_RESERVED_PREFIXES)
+            or bool(_PART_FILE_RE.match(name.strip())))
 
 
 def _non_reserved_name(name: str) -> str:
@@ -1449,20 +1450,55 @@ def _bounded_body(resp) -> bytes:
     return b''.join(parts)
 
 
+_PART_FILE_RE = re.compile(r'^\..+\.part-[0-9a-f]{16}$')
+PART_FILE_MAX_AGE = 24 * 3600   # a leftover temporary download older than this is deleted
+
+
+def _is_part_file_name(name: str) -> bool:
+    """True for the temporary name a download is written under."""
+    return bool(_PART_FILE_RE.match(name))
+
+
+def _sweep_stale_part_files(root: str, max_age: float = PART_FILE_MAX_AGE) -> int:
+    """Delete leftover temporary downloads below *root* that are older than *max_age* seconds."""
+    removed = 0
+    now = time.time()
+    for dirpath, _dirs, files in os.walk(root, followlinks=False):
+        for fn in files:
+            if not _is_part_file_name(fn):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(full)
+                if stat_mod.S_ISREG(st.st_mode) and now - st.st_mtime > max_age:
+                    os.unlink(full)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool = False) -> bool:
     """Write *head* and *chunks* to *path*; stop and delete the file past MAX_DOWNLOAD_BYTES.
 
-    The file is created exclusively and never through a symlink: an existing
-    path (also a dangling link) raises FileExistsError. With *overwrite* the
-    path is unlinked first, so a link is replaced, never followed.
+    The data goes to a temporary '.<name>.part-<random>' file in the same folder,
+    created exclusively and never through a symlink, and is moved into place only
+    when complete: a killed run leaves a '.part-' file, never a short file under
+    the real name. Without *overwrite* an existing path (also a dangling link)
+    raises FileExistsError and is never replaced (hard link, then unlink). With
+    *overwrite* the path is replaced, a link there too, never followed.
     Returns True when the file is complete, False when the limit was hit.
     """
-    if overwrite and os.path.lexists(path):
-        os.unlink(path)
+    import errno
+    import secrets
+    if not overwrite and os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, 'File exists', path)
+    folder, base = os.path.split(path)
+    tmp = os.path.join(folder, f".{base[:100]}.part-{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     written = 0
     complete = False
-    fd = os.open(path, flags, 0o666)  # a failure here leaves nothing of ours to delete
+    fd = os.open(tmp, flags, 0o666)  # a failure here leaves nothing of ours to delete
     try:
         with os.fdopen(fd, 'wb') as f:
             if head:
@@ -1475,16 +1511,32 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
                 f.write(chunk)
             else:
                 complete = True
+        if complete:
+            if overwrite:
+                os.replace(tmp, path)
+            else:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    raise
+                except OSError as e:
+                    if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                        raise
+                    # no hard links on this file system: rename after a last check
+                    if os.path.lexists(path):
+                        raise FileExistsError(errno.EEXIST, 'File exists', path)
+                    os.rename(tmp, path)
+                    return True
+                os.unlink(tmp)
+            return True
     except BaseException:
         try:
-            os.remove(path)
+            os.remove(tmp)
         except OSError:
             pass
         raise
-    if complete:
-        return True
     try:
-        os.remove(path)
+        os.remove(tmp)
     except OSError:
         pass
     return False
@@ -2273,6 +2325,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
     metadata_path = os.path.join(metadata_folder, "METADATA.md")
 
     # Load metadata to check last_fetched and which URLs were previously downloaded
+    _sweep_stale_part_files(metadata_folder)  # leftovers of a killed download
     existing_metadata = CourseMetadata.from_yaml_markdown(metadata_path)
     last_fetched = existing_metadata.last_fetched if existing_metadata else None
     tracked_urls: set = {r.download_url for r in (existing_metadata.file_history if existing_metadata else []) if r.download_url}

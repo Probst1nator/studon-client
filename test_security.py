@@ -1630,3 +1630,61 @@ def test_zip_with_a_cut_short_end_record_is_refused_not_crashed(tmp_path):
     for p in (zp, z64):
         assert s.extract_archive(str(p)) is False
     assert s._zip_declared_entries(str(tmp_path / 'missing.zip')) is None
+
+
+# --- Round 3, item 4: downloads go to a .part- file and move into place when complete ---
+
+def test_killed_download_leaves_a_part_file_not_the_real_name(tmp_path):
+    def killed():
+        yield b'abc'
+        raise KeyboardInterrupt  # what a SIGTERM handler or an exiting thread ends up as
+
+    with pytest.raises(KeyboardInterrupt):
+        s._write_stream_limited(str(tmp_path / 'a.pdf'), killed())
+    assert os.listdir(str(tmp_path)) == []  # cleaned up when the process gets to unwind
+    # a hard kill skips cleanup: only the .part- file remains, never 'a.pdf'
+    seen = {}
+
+    def peek():
+        yield b'abc'
+        seen['names'] = sorted(os.listdir(str(tmp_path)))
+        yield b'def'
+
+    assert s._write_stream_limited(str(tmp_path / 'a.pdf'), peek()) is True
+    assert len(seen['names']) == 1 and s._is_part_file_name(seen['names'][0])
+    assert os.listdir(str(tmp_path)) == ['a.pdf'] and (tmp_path / 'a.pdf').read_bytes() == b'abcdef'
+
+
+def test_download_does_not_replace_a_file_that_appears_meanwhile(tmp_path):
+    target = tmp_path / 'a.pdf'
+
+    def racing():
+        yield b'new'
+        target.write_bytes(b'local edit')
+
+    with pytest.raises(FileExistsError):
+        s._write_stream_limited(str(target), racing())
+    assert target.read_bytes() == b'local edit'
+    assert sorted(os.listdir(str(tmp_path))) == ['a.pdf']
+    assert s._write_stream_limited(str(target), iter([b'owned']), overwrite=True) is True
+    assert target.read_bytes() == b'owned'
+
+
+def test_part_files_do_not_count_as_present_and_old_ones_are_swept(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'C'
+    course.mkdir()
+    old = course / '.x.pdf.part-0123456789abcdef'
+    fresh = course / '.y.pdf.part-fedcba9876543210'
+    old.write_bytes(b'junk')
+    fresh.write_bytes(b'junk')
+    two_days = s.time.time() - 2 * 86400
+    os.utime(old, (two_days, two_days))
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=9'
+    files = [{'url': url, 'path': str(course), 'name': 'x.pdf', 'course_title': 'C'}]
+    n, got = s.download_all_files(COURSE_URL, files, _FakeDownloadSession({url: ('x.pdf', b'real')}),
+                                  course_title='C', base_path=str(course))
+    assert n == 1 and (course / 'x.pdf').read_bytes() == b'real'
+    assert not old.exists() and fresh.exists()
+    assert s._non_reserved_name('.a.part-0123456789abcdef') != '.a.part-0123456789abcdef'
