@@ -2417,3 +2417,25 @@ def test_zip64_locator_with_a_wrong_record_is_refused(tmp_path):
     p.write_bytes(bytes(data))
     with pytest.raises(s.ArchiveLimitError):
         s._check_zip_directory(str(p), 'bad.zip')
+
+
+# --- Round 6: more steering names ----------------------------------------------------
+
+_AGENT_STEERING = ['.opencode', 'opencode.json', 'opencode.jsonc', '.gemini', '.codex',
+                   'AGENTS.override.md', '.agent', '.agents', '.cursor', '.cursorrules',
+                   '.windsurfrules', '.clinerules', '.continue']
+
+
+@pytest.mark.parametrize('name', _AGENT_STEERING)
+def test_agent_config_names_are_steering_names(name):
+    assert s._is_steering_name(name) and s._is_steering_name(name.upper())
+    assert not s._is_steering_name(s._non_reserved_name(name))
+
+
+def test_rename_warning_names_the_original(tmp_path, caplog):
+    (tmp_path / '.Cursorrules').write_text('x')
+    (tmp_path / '.codex').mkdir()
+    with caplog.at_level('WARNING'):
+        assert s._rename_reserved_in_tree(str(tmp_path)) == 2
+    assert "'.Cursorrules'" in caplog.text and "'.codex'" in caplog.text
+    assert sorted(os.listdir(tmp_path)) == ['_Cursorrules (download)', '_codex (download)']

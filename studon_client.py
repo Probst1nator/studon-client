@@ -1084,6 +1084,9 @@ _STEERING_NAMES = frozenset(n.lower() for n in (
     '.git', '.gitmodules', '.gitattributes', '.hg', '.svn', '.claude', 'CLAUDE.md',
     'CLAUDE.local.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json', '.envrc', '.vscode',
     '.idea', '.stignore', '.stfolder', '.stversions', '.direnv',
+    '.opencode', 'opencode.json', 'opencode.jsonc', '.gemini', '.codex',
+    'AGENTS.override.md', '.agent', '.agents', '.cursor', '.cursorrules',
+    '.windsurfrules', '.clinerules', '.continue',
 ))
 
 
@@ -1128,6 +1131,8 @@ def _rename_reserved_in_tree(root: str) -> int:
                     while os.path.lexists(f"{stem} {n}{ext}"):
                         n += 1
                     target = f"{stem} {n}{ext}"
+                logger.warning(f"Renamed reserved name {fn!r} to {os.path.basename(target)!r} "
+                               f"in {dirpath!r}.")
                 os.rename(os.path.join(dirpath, fn), target)
                 renamed += 1
     return renamed
