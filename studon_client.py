@@ -1610,8 +1610,8 @@ def _zip_eocd_info(path: str) -> Optional[Tuple[int, int, int]]:
     """(declared entry count, central-directory size in bytes) from a zip's end record.
 
     Reads the EOCD (and the zip64 EOCD if a field is saturated) from the last
-    64 KiB, before zipfile parses anything. Returns None when no record is
-    found; zipfile then reports the error. Raises ValueError or struct.error
+    64 KiB, before zipfile parses anything, choosing the record the way zipfile does.
+    Returns None when no record is found. Raises ValueError or struct.error
     for a record that is cut short.
     """
     import struct
@@ -1621,9 +1621,17 @@ def _zip_eocd_info(path: str) -> Optional[Tuple[int, int, int]]:
         tail_start = max(0, size - 65536 - 22)
         fh.seek(tail_start)
         tail = fh.read()
-        pos = tail.rfind(b'PK\x05\x06')
-        if pos < 0 or len(tail) < pos + 22:
+        # Same choice as zipfile._EndRecData: a record in the last 22 bytes with an
+        # empty comment wins, otherwise the last signature in the tail is taken.
+        if (len(tail) >= 22 and tail[-22:-18] == b'PK\x05\x06'
+                and tail[-2:] == b'\x00\x00'):
+            pos = len(tail) - 22
+        else:
+            pos = tail.rfind(b'PK\x05\x06')
+        if pos < 0:
             return None
+        if len(tail) < pos + 22:
+            raise ValueError("end record is cut short")
         total = struct.unpack('<H', tail[pos + 10:pos + 12])[0]
         cd_size = struct.unpack('<I', tail[pos + 12:pos + 16])[0]
         eocd_abs = tail_start + pos
@@ -1670,7 +1678,7 @@ def _check_zip_directory(path: str, name: str) -> None:
     except (ValueError, struct.error) as e:
         raise ArchiveLimitError(f"{name}: unreadable zip directory ({e})")
     if info is None:
-        return
+        raise ArchiveLimitError(f"{name}: no zip end record found")
     declared, cd_size, cd_end = info
     _check_archive_limits(declared, 0, name)
     start = cd_end - cd_size

@@ -1975,3 +1975,39 @@ def test_feedback_debug_page_does_not_follow_a_link(tmp_path, monkeypatch):
     s._process_feedback_queue(_FbSess(), mark_seen=False)
     assert victim.read_text() == 'keep'
     assert (target / '_debug_exc_page.html').read_text() == '<html>page</html>'
+
+
+# --- Round 5, item 1: the zip pre-check picks the end record the way zipfile does ---
+
+def _bomb_zip_with_signature_in_eocd(path, n):
+    import struct
+    lh = struct.pack('<4sHHHHHIIIHH', b'PK\x03\x04', 20, 0, 0, 0, 0, 0, 0, 0, 1, 0) + b'a'
+    entry = struct.pack('<4sHHHHHHIIIHHHHHII', b'PK\x01\x02', 20, 20, 0, 0, 0, 0, 0, 0, 0,
+                        1, 0, 0, 0, 0, 0, 0) + b'a'
+    cd = entry * n
+    eocd = b'PK\x05\x06' + struct.pack('<HHHHIIH', 0, 0x4b50, 0x0605, 5, len(cd), len(lh), 0)
+    assert eocd[6:10] == b'PK\x05\x06'
+    path.write_bytes(lh + cd + eocd)
+
+
+def test_zip_precheck_uses_the_end_record_at_the_file_end(tmp_path):
+    zp = tmp_path / 'bomb.zip'
+    _bomb_zip_with_signature_in_eocd(zp, s.MAX_ARCHIVE_MEMBERS + 5)
+    assert s._zip_eocd_info(str(zp))[1] == 47 * (s.MAX_ARCHIVE_MEMBERS + 5)
+    with pytest.raises(s.ArchiveLimitError):
+        s._check_zip_directory(str(zp), 'bomb.zip')
+
+
+def test_zip_precheck_refuses_a_file_without_end_record(tmp_path):
+    zp = tmp_path / 'junk.zip'
+    zp.write_bytes(b'not a zip' * 100)
+    with pytest.raises(s.ArchiveLimitError):
+        s._check_zip_directory(str(zp), 'junk.zip')
+
+
+def test_zip_precheck_still_accepts_a_zip_with_comment(tmp_path):
+    zp = tmp_path / 'c.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        z.writestr('a.txt', 'x')
+        z.comment = b'hello'
+    s._check_zip_directory(str(zp), 'c.zip')
