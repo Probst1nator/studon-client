@@ -1931,3 +1931,47 @@ def test_download_is_never_executable(tmp_path):
     finally:
         os.umask(old)
     assert _x_bits(tmp_path / 'f.bin') == 0
+
+
+# --- Round 4, item 6: feedback root and debug page are written without following links ---
+
+class _FbSess:
+    def get(self, url, *a, **k):
+        class R:
+            text = '<html>page</html>'
+            url = 'https://www.studon.fau.de/studon/x'
+            def raise_for_status(self): pass
+        return R()
+
+
+def _feedback_setup(monkeypatch, tmp_path, attempts):
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path / 'dl'))
+    monkeypatch.setattr(s, 'load_config', lambda: {})
+    entry = {'url': GOOD_EXC, 'sheet': 'Blatt1', 'attempts': attempts}
+    monkeypatch.setattr(s, '_load_feedback_state',
+                        lambda: {'queue': [entry], 'processed_message_ids': []})
+    monkeypatch.setattr(s, '_save_feedback_state', lambda st: None)
+    monkeypatch.setattr(s, '_resolve_course_name', lambda *a, **k: ('Kurs', None))
+    monkeypatch.setattr(s, 'discover_feedback_files', lambda *a, **k: [])
+    (tmp_path / 'dl').mkdir()
+
+
+def test_feedback_queue_refuses_a_symlinked_feedback_root(tmp_path, monkeypatch):
+    _feedback_setup(monkeypatch, tmp_path, 0)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    os.symlink(str(elsewhere), str(tmp_path / 'dl' / 'Feedback'))
+    assert s._process_feedback_queue(_FbSess(), mark_seen=False) == (0, 0, [])
+    assert os.listdir(str(elsewhere)) == []
+
+
+def test_feedback_debug_page_does_not_follow_a_link(tmp_path, monkeypatch):
+    _feedback_setup(monkeypatch, tmp_path, 2)
+    target = tmp_path / 'dl' / 'Feedback' / 'Kurs' / 'Blatt1'
+    target.mkdir(parents=True)
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('keep')
+    os.symlink(str(victim), str(target / '_debug_exc_page.html'))
+    s._process_feedback_queue(_FbSess(), mark_seen=False)
+    assert victim.read_text() == 'keep'
+    assert (target / '_debug_exc_page.html').read_text() == '<html>page</html>'

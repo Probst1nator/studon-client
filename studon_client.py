@@ -6680,6 +6680,11 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
     if not queue:
         return 0, 0, []
 
+    feedback_root = Path(os.path.abspath(DOWNLOAD_FOLDER)) / "Feedback"
+    if feedback_root.is_symlink():
+        logger.warning(f"Feedback queue: {feedback_root} is a symlink; refusing to write feedback through it.")
+        return 0, 0, []
+
     cfg = load_config()
     email_addr = cfg.get("imap_email")
     password = _get_imap_password(email_addr) if email_addr else None
@@ -6694,7 +6699,6 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
             M = None
     selected_folder: Optional[str] = None
 
-    feedback_root = (Path(DOWNLOAD_FOLDER) / "Feedback").resolve()
     feedback_root.mkdir(parents=True, exist_ok=True)
     if verbose:
         print(f"Feedback output root: {feedback_root}")
@@ -6758,7 +6762,8 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
             if entry["attempts"] >= 3:
                 try:
                     debug_html = target_path / f"_debug_exc_page.html"
-                    debug_html.write_text(session.get(url, timeout=15).text, encoding="utf-8")
+                    _write_confined_bytes(str(feedback_root), str(debug_html),
+                                          session.get(url, timeout=15).text.encode("utf-8"))
                     logger.warning(f"  Saved page HTML to {debug_html} for inspection (3 failed attempts).")
                 except Exception:
                     pass
@@ -6780,7 +6785,8 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
             if entry["attempts"] >= 3:
                 try:
                     debug_html = target_path / f"_debug_exc_page.html"
-                    debug_html.write_text(session.get(url, timeout=15).text, encoding="utf-8")
+                    _write_confined_bytes(str(feedback_root), str(debug_html),
+                                          session.get(url, timeout=15).text.encode("utf-8"))
                     logger.warning(f"  Saved page HTML to {debug_html} for inspection (3 failed attempts).")
                     if verbose:
                         print(f"    ⚠️  No actual files downloaded from {len(files_to_download)} candidate link(s). Saved HTML: {debug_html}")
