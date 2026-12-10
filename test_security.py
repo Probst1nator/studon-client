@@ -1799,3 +1799,31 @@ def test_course_folder_path_is_direct_child_only(tmp_path):
     assert os.path.dirname(s._course_folder_path(root, 'a/b')) == root
     os.symlink(str(tmp_path / 'elsewhere'), str(tmp_path / 'Link'))
     assert s._course_folder_path(root, 'Link') is None
+
+
+# --- Round 4, item 2: a course never takes a name kept at the download root ---
+
+@pytest.mark.parametrize('title', ['Bescheinigungen', 'feedback', 'TESTS', 'Modulplan',
+                                   'Modulplan.md', 'Belegungen', '.studon_x', 'timetable_SS26'])
+def test_course_folder_path_suffixes_names_kept_at_the_root(tmp_path, title):
+    path = s._course_folder_path(str(tmp_path), title)
+    assert path == os.path.join(str(tmp_path), s.clean_filename(title) + ' (Kurs)')
+
+
+def test_course_folder_path_keeps_a_tracked_folder_name(tmp_path):
+    (tmp_path / 'Tests').mkdir()
+    (tmp_path / 'Tests' / 'METADATA.md').write_text('x')
+    assert s._course_folder_path(str(tmp_path), 'Tests') == str(tmp_path / 'Tests')
+    assert s._course_folder_path(str(tmp_path), 'Physik') == str(tmp_path / 'Physik')
+
+
+def test_process_single_url_creates_suffixed_folder_for_reserved_title(tmp_path, monkeypatch):
+    dl = tmp_path / 'dl'
+    dl.mkdir()
+    (dl / 'Feedback').mkdir()  # the tool's own folder, no METADATA.md
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(dl))
+    monkeypatch.setattr(s, 'extract_course_title', lambda *a, **k: 'Feedback')
+    monkeypatch.setattr(s, 'discover_items_recursive', lambda *a, **k: None)
+    s.process_single_url('https://www.studon.fau.de/studon/goto.php?target=crs_9', object())
+    assert (dl / 'Feedback (Kurs)' / 'METADATA.md').exists()
+    assert not (dl / 'Feedback' / 'METADATA.md').exists()

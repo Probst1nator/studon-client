@@ -1366,15 +1366,35 @@ def _check_confined(root: str, path: str, final_may_be_link: bool = False) -> st
     return path
 
 
+# Folders and files the tool or the user keeps at the download root. A new course must
+# not take one of these names (compared case-insensitively, with or without extension).
+_ROOT_KEPT_NAMES = frozenset(
+    {n.lower() for n in _RESERVED_NAMES}
+    | {os.path.splitext(n)[0].lower() for n in _RESERVED_NAMES}
+    | {'bescheinigungen', 'feedback', 'tests', 'modulplan', 'timetable', 'enrollment'}
+)
+COURSE_FOLDER_SUFFIX = ' (Kurs)'
+
+
+def _is_root_kept_name(name: str) -> bool:
+    low = name.strip().lower()
+    return (low in _ROOT_KEPT_NAMES or low.startswith(_RESERVED_PREFIXES)
+            or low.startswith('timetable_') or bool(_PART_FILE_RE.match(name.strip())))
+
+
 def _course_folder_path(root: str, title: str) -> Optional[str]:
     """Path of the course folder for *title* as a direct child of *root*, or None.
 
     The title goes through clean_filename first. The result must be a single
-    path component below *root* and must not pass through a symlink.
+    path component below *root* and must not pass through a symlink. A title that
+    equals a name kept at the root gets the suffix ' (Kurs)', unless that folder
+    is already a tracked course (it has a METADATA.md): tracked folders keep their names.
     """
     name = clean_filename(title or '')
     if not name or name.startswith('..'):
         return None
+    if _is_root_kept_name(name) and not os.path.isfile(os.path.join(root, name, 'METADATA.md')):
+        name += COURSE_FOLDER_SUFFIX
     path = os.path.join(root, name)
     try:
         if len(_confined_parts(root, path)) != 1:
@@ -5406,8 +5426,9 @@ def run_discover_from_timetable(debug: bool = False) -> None:
         except BotCheckError:
             course_title = None
         if course_title:
-            meta_path = os.path.join(DOWNLOAD_FOLDER, course_title, "METADATA.md")
-            if os.path.exists(meta_path):
+            folder = _course_folder_path(DOWNLOAD_FOLDER, course_title)
+            meta_path = os.path.join(folder, "METADATA.md") if folder else ""
+            if meta_path and os.path.exists(meta_path):
                 _add_timetable_title_to_course(meta_path, title)
 
         print(f"   📦 Registered '{title}' ({n_dl} downloaded, {n_ex} extracted).")
@@ -9236,7 +9257,11 @@ def run_add_courses(targets: List[str], fetch: bool = True) -> None:
         if not course_title:
             print(f"❌ {ref_id}: could not read the course title.")
             continue
-        metadata_path = os.path.join(DOWNLOAD_FOLDER, course_title, 'METADATA.md')
+        folder = _course_folder_path(DOWNLOAD_FOLDER, course_title)
+        if folder is None:
+            print(f"❌ {ref_id}: the course title is not usable as a folder name.")
+            continue
+        metadata_path = os.path.join(folder, 'METADATA.md')
         if os.path.exists(metadata_path):
             print(f"⚠️  {ref_id}: the folder '{course_title}' already belongs to another course. Skipped.")
             continue
