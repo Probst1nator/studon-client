@@ -1867,3 +1867,21 @@ def test_process_feedback_queue_never_fetches_an_invalid_url(tmp_path, monkeypat
             raise AssertionError('fetched')
     s._process_feedback_queue(Sess(), mark_seen=False)
     assert calls == []
+
+
+# --- Round 4, item 4: the zip64 locator is read only at exactly eocd - 20 ---
+
+def test_zip_eocd_info_ignores_a_decoy_locator_in_the_comment(tmp_path):
+    import struct
+    z64 = b'PK\x06\x06' + struct.pack('<QHHIIQQQQ', 44, 45, 45, 0, 0, 7, 7, 0, 0)
+    decoy = b'PK\x06\x07' + struct.pack('<IQI', 0, 0, 1)
+    cd = b'PK\x01\x02' + b'\0' * 42
+    # saturated count, no locator before the end record, a decoy in the data before it
+    eocd = b'PK\x05\x06' + struct.pack('<HHHHIIH', 0, 0, 0xFFFF, 0xFFFF, len(cd), 0, 0)
+    (tmp_path / 'd.zip').write_bytes(z64 + decoy + b'X' * 40 + cd + eocd)
+    total, cd_size, _ = s._zip_eocd_info(str(tmp_path / 'd.zip'))
+    assert total == 0xFFFF  # the decoy was not followed
+    # the real locator directly before the end record is followed
+    loc = b'PK\x06\x07' + struct.pack('<IQI', 0, 0, 1)
+    (tmp_path / 'r.zip').write_bytes(z64 + loc + eocd)
+    assert s._zip_eocd_info(str(tmp_path / 'r.zip'))[0] == 7

@@ -1607,8 +1607,10 @@ def _zip_eocd_info(path: str) -> Optional[Tuple[int, int, int]]:
         eocd_abs = tail_start + pos
         if total != 0xFFFF and cd_size != 0xFFFFFFFF:
             return total, cd_size, eocd_abs
-        loc = tail.rfind(b'PK\x06\x07', 0, pos)
-        if loc < 0 or len(tail) < loc + 20:
+        # Like zipfile: the locator sits exactly 20 bytes before the end record.
+        # A locator-looking string anywhere else (a comment) is not read.
+        loc = pos - 20
+        if loc < 0 or tail[loc:loc + 4] != b'PK\x06\x07':
             return total, cd_size, eocd_abs
         z64_offset = struct.unpack('<Q', tail[loc + 8:loc + 16])[0]
         fh.seek(z64_offset)
