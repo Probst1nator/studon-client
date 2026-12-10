@@ -99,7 +99,7 @@ def status() -> Dict[str, Any]:
 
 @mcp.tool(annotations=WRITE)
 def sync_course(course: str, wait: bool = True, timeout_s: int = 300,
-                interactive: bool = True) -> Dict[str, Any]:
+                interactive: bool = False) -> Dict[str, Any]:
     """Ask the daemon to fetch one course now. Returns the new files. interactive=true may open the StudOn login page."""
     tray = _tray()
     timeout = max(1, min(int(timeout_s), MAX_WAIT_S)) if wait else 0

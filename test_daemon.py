@@ -474,6 +474,11 @@ def test_mcp_sync_course_passes_interactive_to_the_job(mcp_env, served):
     studon_mcp.sync_course("100", interactive=False)
     assert served.queue.recent(1)[0].interactive is False
     studon_mcp.sync_course("200")
+    assert served.queue.recent(1)[0].interactive is False
+    try:
+        studon_mcp.sync_course("300", interactive=True)
+    except Exception:
+        pass  # the stub job reports a failed login; the job's flag is what matters
     assert served.queue.recent(1)[0].interactive is True
 
 

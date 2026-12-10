@@ -1105,3 +1105,59 @@ def test_every_session_request_has_a_timeout():
                 missing.append(f'{fn}:{n.lineno}')
     assert not missing, missing
     assert s.PAGE_TIMEOUT == (10, 60)
+
+
+# --- Login and cookie URLs must be StudOn URLs ---------------------------------------
+
+def test_login_url_falls_back_to_the_fixed_studon_url():
+    assert s._studon_login_url('https://www.studon.fau.de/studon/goto.php?target=crs_1') \
+        == 'https://www.studon.fau.de/studon/goto.php?target=crs_1'
+    for bad in ('https://evil.example/x', 'http://www.studon.fau.de/x', '', None,
+                'https://www.campo.fau.de/x', 'file:///etc/passwd', 'javascript:alert(1)'):
+        assert s._studon_login_url(bad) == s.STUDON_LOGIN_URL
+
+
+def test_open_url_in_browser_refuses_foreign_urls(monkeypatch):
+    opened = []
+    monkeypatch.setattr(s.webbrowser, 'open', lambda u: opened.append(u))
+    s._open_url_in_browser('https://evil.example/phish')
+    s._open_url_in_browser('https://www.campo.fau.de/qisserver/x')
+    assert opened == [s.STUDON_LOGIN_URL, 'https://www.campo.fau.de/qisserver/x']
+
+
+def test_first_course_url_skips_non_studon_sources(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    monkeypatch.setattr(s, 'find_all_metadata_files', lambda base: [
+        ('a', 'https://evil.example/x', 'A'),
+        ('b', 'https://www.studon.fau.de/studon/goto.php?target=crs_2', 'B')])
+    assert s._get_first_course_url().endswith('crs_2')
+    monkeypatch.setattr(s, 'find_all_metadata_files', lambda base: [('a', 'https://evil.example/x', 'A')])
+    assert s._get_first_course_url() == s.STUDON_LOGIN_URL
+
+
+def test_cookie_bearing_get_never_goes_to_a_foreign_source_url(monkeypatch):
+    requested = []
+
+    class Sess:
+        def __init__(self):
+            self.cookies = type('J', (), {'update': lambda self, c: None})()
+            self.headers = {}
+
+        def get(self, url, **kw):
+            requested.append(url)
+            raise AssertionError('no request expected')
+
+    monkeypatch.setattr(s.requests, 'Session', Sess)
+    monkeypatch.setattr(s, '_firefox_studon_cookies', lambda loader=None: {})
+    monkeypatch.setattr(s, 'find_all_metadata_files',
+                        lambda base: [('p', 'https://evil.example/x', 'F')])
+    # optimistic accept: no StudOn URL to validate against, and no request sent
+    assert s._try_load_cookies_from_browser('firefox') is not None
+    assert requested == []
+
+
+def test_mcp_sync_course_defaults_to_not_interactive():
+    import inspect
+    import studon_mcp
+    fn = getattr(studon_mcp.sync_course, 'fn', studon_mcp.sync_course)
+    assert inspect.signature(fn).parameters['interactive'].default is False
