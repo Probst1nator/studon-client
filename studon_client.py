@@ -3667,9 +3667,12 @@ def _launch_tray(login_url: Optional[str] = None) -> None:
     if not _has_display() or not _system_python_has_appindicator():
         return
     env = _notify_env()
-    env.update(_graphical_session_env())
-    if not (env.get("WAYLAND_DISPLAY") or env.get("XAUTHORITY")):
-        return  # no desktop login yet: GTK would abort; the daemon retries later
+    login_env = _graphical_session_env()
+    env.update(login_env)
+    # The desktop login exports DISPLAY or WAYLAND_DISPLAY into the user manager. The
+    # @reboot cron line's own DISPLAY=:0 does not count: before the login GTK aborts.
+    if not (login_env.get("WAYLAND_DISPLAY") or login_env.get("DISPLAY")):
+        return  # no desktop login yet; the daemon retries later
     if not _ensure_tray_script():
         return
     # Descriptive fields only: forcing state="idle" here would wipe a live

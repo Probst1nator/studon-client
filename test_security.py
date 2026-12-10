@@ -1187,3 +1187,24 @@ def test_real_run_still_creates_folders(tmp_path):
     start = 'https://www.studon.fau.de/course'
     s.discover_items_recursive(start, str(tmp_path / 'C'), _FakeSession({start: _folder_page()}), [])
     assert (tmp_path / 'C' / 'Week 1').is_dir()
+
+
+def test_tray_starts_only_after_the_desktop_login(monkeypatch, tmp_path):
+    started = []
+    monkeypatch.setattr(s, "_tray_proc", None)
+    monkeypatch.setattr(s, "_tray_closed", lambda: False)
+    monkeypatch.setattr(s, "_has_display", lambda: True)
+    monkeypatch.setattr(s, "_system_python_has_appindicator", lambda: True)
+    monkeypatch.setattr(s, "_ensure_tray_script", lambda: True)
+    monkeypatch.setattr(s, "_write_tray_status", lambda **kw: None)
+    monkeypatch.setattr(s, "_read_tray_status", lambda: {})
+    monkeypatch.setattr(s, "_notify_env", lambda: {"DISPLAY": ":0"})
+    monkeypatch.setattr(s.subprocess, "Popen", lambda argv, **kw: started.append(kw["env"]) or object())
+    # Before the login: only the cron line's DISPLAY, nothing in the user manager.
+    monkeypatch.setattr(s, "_graphical_session_env", lambda: {})
+    s._launch_tray()
+    assert started == []
+    # X11 login without XAUTHORITY: DISPLAY from the user manager is enough.
+    monkeypatch.setattr(s, "_graphical_session_env", lambda: {"DISPLAY": ":0"})
+    s._launch_tray()
+    assert len(started) == 1 and started[0]["DISPLAY"] == ":0"
