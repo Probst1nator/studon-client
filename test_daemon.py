@@ -393,6 +393,20 @@ def test_recent_updates_all_course_and_since(downloads):
         D.recent_updates(str(downloads), since="last tuesday")
 
 
+def test_recent_updates_skips_a_broken_or_zoned_timestamp(tmp_path):
+    course = tmp_path / "Gamma"
+    course.mkdir()
+    (course / "METADATA.md").write_text(
+        "---\ncourse_title: Gamma\nsource_url: https://www.studon.fau.de/studon/goto.php?target=crs_5\n"
+        "file_history:\n"
+        "- filepath: bad.pdf\n  timestamp: 'yesterday'\n"
+        "- filepath: zoned.pdf\n  timestamp: '2026-10-25T10:00:00+00:00'\n"
+        "- filepath: old.pdf\n  timestamp: '2026-01-01T10:00:00'\n"
+        "---\n", encoding="utf-8")
+    out = D.recent_updates(str(tmp_path), since="2026-10-21")
+    assert [e["path"] for e in out["entries"]] == ["Gamma/zoned.pdf"]
+
+
 def test_recent_updates_falls_back_to_the_log(tmp_path):
     (tmp_path / "RECENT_UPDATES.md").write_text(
         "# StudOn Recent Updates\n\nLast updated: 2026-10-19 19:32:58\n\n"

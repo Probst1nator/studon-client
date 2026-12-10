@@ -654,8 +654,15 @@ def recent_updates(download_folder: str, course: Optional[str] = None, since: Op
             if not isinstance(rec, dict) or not rec.get("filepath"):
                 continue
             ts = _as_iso(rec.get("timestamp"))
-            if cutoff and (not ts or datetime.fromisoformat(ts) < cutoff):
-                continue
+            if cutoff:
+                try:
+                    when = datetime.fromisoformat(ts) if ts else None
+                    if when is not None and when.tzinfo is not None:
+                        when = when.astimezone().replace(tzinfo=None)
+                except ValueError:
+                    when = None
+                if when is None or when < cutoff:
+                    continue
             entries.append({
                 "course": c["title"], "downloaded_at": ts,
                 "path": os.path.join(os.path.relpath(c["path"], download_folder), str(rec["filepath"])),
