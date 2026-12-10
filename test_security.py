@@ -1208,3 +1208,32 @@ def test_tray_starts_only_after_the_desktop_login(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "_graphical_session_env", lambda: {"DISPLAY": ":0"})
     s._launch_tray()
     assert len(started) == 1 and started[0]["DISPLAY"] == ":0"
+
+
+# --- Round 2 ----------------------------------------------------------------------
+
+def test_collision_rename_never_takes_a_reserved_name(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'IML'
+    sub = course / 'Sub'
+    sub.mkdir(parents=True)
+    base = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id='
+    u1, u2 = base + '1', base + '2'
+    files = [{'url': u1, 'path': str(sub), 'name': 'Blatt1', 'course_title': 'IML'},
+             {'url': u2, 'path': str(sub), 'name': 'METADATA', 'course_title': 'IML'}]
+    session = _FakeDownloadSession({u1: ('x.md', b'first'), u2: ('x.md', b'second')})
+    _, downloaded = s.download_all_files(COURSE_URL, files, session,
+                                         course_title='IML', base_path=str(course))
+    names = sorted(os.path.basename(p) for p in downloaded)
+    assert 'METADATA.md' not in names and len(names) == 2
+    assert not (sub / 'METADATA.md').exists()
+
+
+def test_reserved_rename_in_tree_does_not_overwrite(tmp_path):
+    (tmp_path / 'METADATA.md').write_text('new')
+    (tmp_path / 'METADATA (download).md').write_text('old')
+    assert s._rename_reserved_in_tree(str(tmp_path)) == 1
+    assert (tmp_path / 'METADATA (download).md').read_text() == 'old'
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        'METADATA (download) 2.md', 'METADATA (download).md']

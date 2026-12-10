@@ -1073,8 +1073,14 @@ def _rename_reserved_in_tree(root: str) -> int:
     for dirpath, _dirs, files in os.walk(root):
         for fn in files:
             if _is_reserved_name(fn):
-                os.replace(os.path.join(dirpath, fn),
-                           os.path.join(dirpath, _non_reserved_name(fn)))
+                target = os.path.join(dirpath, _non_reserved_name(fn))
+                if os.path.lexists(target):  # never overwrite: pick a free name
+                    stem, ext = os.path.splitext(target)
+                    n = 2
+                    while os.path.lexists(f"{stem} {n}{ext}"):
+                        n += 1
+                    target = f"{stem} {n}{ext}"
+                os.rename(os.path.join(dirpath, fn), target)
                 renamed += 1
     return renamed
 
@@ -1906,6 +1912,7 @@ def _disambiguate_filepath(filepath: str, item_title: str, file_url: str,
     candidates.extend(f"{stem}_{n}{ext}" for n in range(2, 100))
 
     for candidate in candidates:
+        candidate = _non_reserved_name(candidate)
         alt = os.path.join(folder, candidate)
         if os.path.abspath(alt) not in claimed and not os.path.exists(alt):
             return alt
