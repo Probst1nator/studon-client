@@ -4,6 +4,7 @@ Covers the path-traversal, archive-extraction, domain-validation and
 git-handling hardening from the 2026-05 security audit. Run with: pytest -q
 """
 import io
+import json
 import os
 import sys
 import subprocess
@@ -1827,3 +1828,42 @@ def test_process_single_url_creates_suffixed_folder_for_reserved_title(tmp_path,
     s.process_single_url('https://www.studon.fau.de/studon/goto.php?target=crs_9', object())
     assert (dl / 'Feedback (Kurs)' / 'METADATA.md').exists()
     assert not (dl / 'Feedback' / 'METADATA.md').exists()
+
+
+# --- Round 4, item 3: queued feedback links pass the exercise-URL gate ---
+
+GOOD_EXC = 'https://www.studon.fau.de/studon/goto.php?target=exc_123_4'
+
+
+def test_is_valid_feedback_url_only_accepts_canonical_exercise_links():
+    assert s._is_valid_feedback_url(GOOD_EXC)
+    assert s._is_valid_feedback_url('https://www.studon.fau.de/studon/go/exc/12/34')
+    assert not s._is_valid_feedback_url('https://evil.example/studon/go/exc/12/34')
+    assert not s._is_valid_feedback_url('https://evil.example/?u=' + GOOD_EXC)
+    assert not s._is_valid_feedback_url(GOOD_EXC + '&x=1')
+    assert not s._is_valid_feedback_url('https://www.studon.fau.de/studon/goto.php?target=crs_1')
+    assert not s._is_valid_feedback_url(None)
+
+
+def test_load_feedback_state_drops_invalid_queue_entries(tmp_path, monkeypatch):
+    f = tmp_path / 'state.json'
+    f.write_text(json.dumps({'queue': [{'url': GOOD_EXC}, {'url': 'https://evil.example/x'},
+                                       {'nourl': 1}, 'junk']}))
+    monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(f))
+    assert s._load_feedback_state()['queue'] == [{'url': GOOD_EXC}]
+
+
+def test_process_feedback_queue_never_fetches_an_invalid_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    monkeypatch.setattr(s, 'load_config', lambda: {})
+    monkeypatch.setattr(s, '_load_feedback_state',
+                        lambda: {'queue': [{'url': 'https://evil.example/x'}], 'processed_message_ids': []})
+    monkeypatch.setattr(s, '_save_feedback_state', lambda st: None)
+    calls = []
+
+    class Sess:
+        def get(self, url, *a, **k):
+            calls.append(url)
+            raise AssertionError('fetched')
+    s._process_feedback_queue(Sess(), mark_seen=False)
+    assert calls == []

@@ -6246,6 +6246,23 @@ def _is_genuine_feedback_email(subject: str, from_header: str) -> bool:
     return host == STUDON_DOMAIN or host.endswith('.' + STUDON_DOMAIN)
 
 
+def _is_valid_feedback_url(url: object) -> bool:
+    """True when *url* is exactly a canonical StudOn exercise link (the mail-link gate)."""
+    return isinstance(url, str) and _extract_studon_exc_url(url) == url
+
+
+def _drop_invalid_feedback_entries(queue: object) -> list:
+    """The queue entries whose url passes the exercise-URL gate; others are dropped with a warning."""
+    kept = []
+    for entry in queue if isinstance(queue, list) else []:
+        if isinstance(entry, dict) and _is_valid_feedback_url(entry.get("url")):
+            kept.append(entry)
+        else:
+            shown = entry.get("url") if isinstance(entry, dict) else entry
+            logger.warning(f"Feedback queue: dropped an entry with an invalid link: {str(shown)[:80]!r}")
+    return kept
+
+
 def _load_feedback_state() -> dict:
     """Load feedback queue + processed message-ids."""
     if not os.path.exists(FEEDBACK_STATE_FILE):
@@ -6255,6 +6272,7 @@ def _load_feedback_state() -> dict:
             data = json.load(f)
             data.setdefault("processed_message_ids", [])
             data.setdefault("queue", [])
+            data["queue"] = _drop_invalid_feedback_entries(data["queue"])
             return data
     except (json.JSONDecodeError, OSError) as e:
         logger.warning(f"Could not read feedback state file ({e}); starting fresh.")
@@ -6663,6 +6681,9 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
 
     for entry in queue:
         url = entry["url"]
+        if not _is_valid_feedback_url(url):
+            logger.warning(f"Feedback queue: dropped an entry with an invalid link: {str(url)[:80]!r}")
+            continue
         try:
             course_name, _ = _resolve_course_name(url, session)
         except StudOnError as e:
