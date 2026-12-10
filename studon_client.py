@@ -1112,7 +1112,7 @@ def extract_course_title(page_url: str, session: requests.Session, debug: bool =
         logger.warning(f"Refusing to fetch off-domain URL for course title: {page_url}")
         return None
     try:
-        response = session.get(page_url)
+        response = session.get(page_url, timeout=PAGE_TIMEOUT)
         response.raise_for_status()
         if _is_bot_check_page(response.text):
             raise BotCheckError(page_url)
@@ -1220,6 +1220,8 @@ def _is_safe_archive_member(member_name: str, extract_dir: str) -> bool:
     return dest == base or dest.startswith(base + os.sep)
 
 
+# (connect, read) seconds for every page request and every streaming download
+PAGE_TIMEOUT = (10, 60)
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3          # a download is stopped and deleted past this
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 4 * 1024 ** 3  # an archive larger than this unpacked is refused
 MAX_ARCHIVE_MEMBERS = 20000                 # an archive with more members is refused
@@ -1687,7 +1689,7 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
         return
 
     try:
-        response = session.get(page_url)
+        response = session.get(page_url, timeout=PAGE_TIMEOUT)
         response.raise_for_status()
         soup = BeautifulSoup(response.text, "html.parser")
     except requests.RequestException as e:
@@ -2021,7 +2023,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                             print()
                             first_file_printed = True
                         print(f"      ↓ {expected_name} (remote update)", end='', flush=True)
-                        update_resp = session.get(file_url, stream=True, timeout=(10, 60))
+                        update_resp = session.get(file_url, stream=True, timeout=PAGE_TIMEOUT)
                         update_resp.raise_for_status()
                         if not _write_stream_limited(new_path, update_resp.iter_content(chunk_size=8192)):
                             print("  ✗ (over the size limit, deleted)")
@@ -2051,7 +2053,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 print()
                 first_file_printed = True
             print(f"      ↓ {expected_name}", end='', flush=True)
-            file_response = session.get(file_url, stream=True, timeout=(10, 60))
+            file_response = session.get(file_url, stream=True, timeout=PAGE_TIMEOUT)
             file_response.raise_for_status()
 
             # Try to get filename from Content-Disposition header first
@@ -6769,7 +6771,7 @@ def _fetch_timetable_entries() -> Optional[Tuple[str, List[Dict]]]:
         s.cookies.update(browser_cookie3.firefox(domain_name='fau.de'))
         s.cookies.update(browser_cookie3.firefox(domain_name=CAMPO_DOMAIN))
         s.headers.update({'User-Agent': 'Mozilla/5.0'})
-        r = s.get(CAMPO_TIMETABLE_URL)
+        r = s.get(CAMPO_TIMETABLE_URL, timeout=PAGE_TIMEOUT)
         if campo_auth.is_unauthenticated(r):
             _handle_campo_auth_failure(f"Stundenplan, HTTP {r.status_code}")
             return None
@@ -6981,7 +6983,7 @@ def _post_timetable_form(
         data.append((name, value))
     data.append((button_name, ''))
     try:
-        r = session.post(post_url, data=data, allow_redirects=True)
+        r = session.post(post_url, data=data, allow_redirects=True, timeout=PAGE_TIMEOUT)
     except Exception as e:
         logger.warning(f"Timetable form POST failed: {e}")
         return None
@@ -7016,7 +7018,7 @@ def _fetch_timetable_entries_for_term(term_spec: str) -> Optional[Tuple[str, Lis
     if session is None:
         return None
     try:
-        r = session.get(CAMPO_TIMETABLE_URL)
+        r = session.get(CAMPO_TIMETABLE_URL, timeout=PAGE_TIMEOUT)
         if campo_auth.is_unauthenticated(r):
             _handle_campo_auth_failure(f"Stundenplan, HTTP {r.status_code}")
             return None
@@ -7093,7 +7095,7 @@ def _post_jsf_detail_button(
     # Trigger the specific command button by name.
     data.append((button_name, ''))
     try:
-        r = session.post(post_url, data=data, allow_redirects=True)
+        r = session.post(post_url, data=data, allow_redirects=True, timeout=PAGE_TIMEOUT)
     except Exception as e:
         logger.warning(f"JSF detail-button POST failed: {e}")
         return None

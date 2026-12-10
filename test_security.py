@@ -1085,3 +1085,23 @@ def test_small_archive_still_extracts(tmp_path):
         z.writestr('a.txt', 'hello')
     assert s.extract_archive(str(tmp_path / 'ok.zip')) is True
     assert (tmp_path / 'ok' / 'a.txt').read_text() == 'hello'
+
+
+# --- Every requests call carries a timeout -----------------------------------------
+
+def test_every_session_request_has_a_timeout():
+    import ast
+    receivers = {'session', 's', 'sess', 'requests', 'campo_session', 'studon_session'}
+    here = os.path.dirname(os.path.abspath(__file__))
+    missing = []
+    for fn in ('studon_client.py', 'campo_search.py', 'campo_auth.py',
+               'campo_modulhandbuch.py', 'studon_testpass.py', 'studon_gui.py'):
+        tree = ast.parse(open(os.path.join(here, fn), encoding='utf-8').read())
+        for n in ast.walk(tree):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr in ('get', 'post', 'head', 'put', 'request')
+                    and ast.unparse(n.func.value) in receivers
+                    and not any(k.arg == 'timeout' for k in n.keywords)):
+                missing.append(f'{fn}:{n.lineno}')
+    assert not missing, missing
+    assert s.PAGE_TIMEOUT == (10, 60)
