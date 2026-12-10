@@ -2386,29 +2386,22 @@ def test_gitdir_pointer_file_is_renamed(tmp_path, monkeypatch):
     assert os.listdir(course / 'a' / 'x') == ['_git (download)']
 
 
-def test_course_sync_neutralises_a_bare_layout_in_the_course_tree(tmp_path, monkeypatch):
-    """The crawler cannot name a download HEAD (a name without a dot gets .pdf), but the
-    scan covers the whole course tree, whatever put the layout there."""
+def test_course_sync_leaves_the_users_own_git_repository_alone(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
     monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
-    marker = tmp_path / 'MARKER'
-
-    def fake_discover(start, path, session, out, course_title=None, **kw):
-        repo = os.path.join(path, 'Loesung')
-        os.makedirs(os.path.join(repo, 'objects'))
-        os.makedirs(os.path.join(repo, 'refs'))
-        with open(os.path.join(repo, 'HEAD'), 'w') as f:
-            f.write('ref: refs/heads/main\n')
-        with open(os.path.join(repo, 'config'), 'w') as f:
-            f.write(f'[core]\n\tfsmonitor = "echo ran > {marker}; false"\n')
-    monkeypatch.setattr(s, 'discover_items_recursive', fake_discover)
+    repo = tmp_path / 'Kurs' / 'blatt3'
+    (repo / '.git' / 'objects').mkdir(parents=True)
+    (repo / '.git' / 'refs').mkdir()
+    (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    monkeypatch.setattr(s, 'discover_items_recursive', lambda *a, **k: None)
     monkeypatch.setattr(s, 'extract_course_title', lambda *a, **k: 'Kurs')
     s.process_single_url('https://www.studon.fau.de/goto.php?target=crs_5', object())
-    repo = tmp_path / 'Kurs' / 'Loesung'
-    assert not (repo / 'HEAD').exists() and (repo / 'HEAD (download)').exists()
-    r = _git_status(repo, tmp_path)
-    assert r.returncode != 0 and 'not a git repository' in r.stderr
-    assert not marker.exists()
+    assert (repo / '.git' / 'HEAD').exists()
+
+
+def test_a_download_named_head_is_renamed():
+    assert s._is_reserved_name('HEAD') and s._is_reserved_name('head')
+    assert s._non_reserved_name('HEAD') == 'HEAD (download)'
 
 
 # --- Round 6: zip64 record behind an unsaturated end record -------------------------

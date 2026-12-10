@@ -1087,6 +1087,7 @@ _STEERING_NAMES = frozenset(n.lower() for n in (
     '.opencode', 'opencode.json', 'opencode.jsonc', '.gemini', '.codex',
     'AGENTS.override.md', '.agent', '.agents', '.cursor', '.cursorrules',
     '.windsurfrules', '.clinerules', '.continue',
+    'HEAD',  # git takes any folder with a HEAD file (plus objects and refs) for a repository
 ))
 
 
@@ -3026,7 +3027,6 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
     if total_files == 0:
         metadata_path = os.path.join(final_download_path, "METADATA.md")
         update_course_metadata(metadata_path, course_title, start_url, [], interactive_items)
-        _neutralise_git_dirs(final_download_path)
         return 0, 0, []
 
     num_downloaded, downloaded_files = download_all_files(start_url, all_files_to_download, session, course_title, final_download_path, interactive_items)
@@ -3041,7 +3041,8 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
                 if extract_archive(filepath):
                     num_extracted += 1
 
-    _neutralise_git_dirs(final_download_path)  # a downloaded folder tree can look like a repository
+    # No scan of the whole course tree here: it would also hit the user's own git
+    # repositories. Downloads and archive members named HEAD are renamed as they arrive.
     return num_downloaded, num_extracted, downloaded_files
 
 # --- AUTO-UPDATER HELPER FUNCTIONS ---
