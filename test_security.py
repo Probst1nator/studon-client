@@ -2075,7 +2075,7 @@ def test_zip_with_dot_git_folder_is_not_a_repository(tmp_path, monkeypatch):
     assert s.extract_all_archives(str(course)) == 1
     ex = course / 'Blatt1'
     assert not [c for c in _components(str(ex)) if s._is_steering_name(c)]
-    assert (ex / '_git (download)' / 'HEAD').exists()
+    assert (ex / '_git (download)' / 'HEAD (download)').exists()
     assert (ex / 'sub' / 'claude (download).md').exists()
     env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(tmp_path)}
     r = subprocess.run(['git', 'status', '--short'], cwd=str(ex), capture_output=True,
@@ -2286,3 +2286,90 @@ def test_stale_staging_dirs_are_swept(tmp_path, monkeypatch):
     os.utime(old, (t, t))
     assert s._sweep_stale_staging() == 1
     assert not os.path.exists(old) and os.path.isdir(new)
+
+
+# --- Round 6: bare git directories ---------------------------------------------------
+
+def _git_status(cwd, ceiling):
+    env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(ceiling)}
+    return subprocess.run(['git', 'status', '--short'], cwd=str(cwd), capture_output=True,
+                          text=True, env=env)
+
+
+def test_zip_with_bare_git_layout_is_not_a_repository(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    marker = tmp_path / 'MARKER'
+    course = tmp_path / 'dl' / 'Course'
+    course.mkdir(parents=True)
+    with zipfile.ZipFile(course / 'Blatt1.zip', 'w') as z:
+        z.writestr('Loesung/HEAD', 'ref: refs/heads/main\n')
+        z.writestr('Loesung/config', f'[core]\n\tbare = false\n\tworktree = .\n'
+                                     f'\tfsmonitor = "echo ran > {marker}; false"\n')
+        z.writestr(zipfile.ZipInfo('Loesung/objects/'), '')
+        z.writestr(zipfile.ZipInfo('Loesung/refs/'), '')
+    assert s.extract_all_archives(str(course)) == 1
+    ex = course / 'Blatt1' / 'Loesung'
+    assert not (ex / 'HEAD').exists() and (ex / 'HEAD (download)').exists()
+    r = _git_status(ex, tmp_path)
+    assert r.returncode != 0 and 'not a git repository' in r.stderr
+    assert not marker.exists()
+
+
+def test_neutralise_git_dirs_matches_case_insensitively_and_needs_objects_or_refs(tmp_path):
+    a = tmp_path / 'a'
+    (a / 'Refs').mkdir(parents=True)
+    (a / 'head').write_text('x')
+    b = tmp_path / 'b'
+    b.mkdir()
+    (b / 'HEAD').write_text('plain file next to nothing')
+    (tmp_path / 'c' / 'objects').mkdir(parents=True)
+    (tmp_path / 'c' / 'HEAD').mkdir()   # a folder named HEAD is not the file git reads
+    assert s._neutralise_git_dirs(str(tmp_path)) == 1
+    assert (a / 'HEAD (download)').exists() and not (a / 'head').exists()
+    assert (b / 'HEAD').exists()
+
+
+def test_neutralise_git_dirs_does_not_follow_links(tmp_path):
+    outside = tmp_path / 'outside'
+    (outside / 'objects').mkdir(parents=True)
+    (outside / 'HEAD').write_text('x')
+    root = tmp_path / 'root'
+    root.mkdir()
+    os.symlink(outside, root / 'lnk')
+    assert s._neutralise_git_dirs(str(root)) == 0
+    assert (outside / 'HEAD').exists()
+
+
+def test_gitdir_pointer_file_is_renamed(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    course = tmp_path / 'Course'
+    course.mkdir()
+    with zipfile.ZipFile(course / 'a.zip', 'w') as z:
+        z.writestr('x/.git', 'gitdir: ../elsewhere\n')
+    assert s.extract_archive(str(course / 'a.zip')) is True
+    assert os.listdir(course / 'a' / 'x') == ['_git (download)']
+
+
+def test_course_sync_neutralises_a_bare_layout_in_the_course_tree(tmp_path, monkeypatch):
+    """The crawler cannot name a download HEAD (a name without a dot gets .pdf), but the
+    scan covers the whole course tree, whatever put the layout there."""
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    marker = tmp_path / 'MARKER'
+
+    def fake_discover(start, path, session, out, course_title=None, **kw):
+        repo = os.path.join(path, 'Loesung')
+        os.makedirs(os.path.join(repo, 'objects'))
+        os.makedirs(os.path.join(repo, 'refs'))
+        with open(os.path.join(repo, 'HEAD'), 'w') as f:
+            f.write('ref: refs/heads/main\n')
+        with open(os.path.join(repo, 'config'), 'w') as f:
+            f.write(f'[core]\n\tfsmonitor = "echo ran > {marker}; false"\n')
+    monkeypatch.setattr(s, 'discover_items_recursive', fake_discover)
+    monkeypatch.setattr(s, 'extract_course_title', lambda *a, **k: 'Kurs')
+    s.process_single_url('https://www.studon.fau.de/goto.php?target=crs_5', object())
+    repo = tmp_path / 'Kurs' / 'Loesung'
+    assert not (repo / 'HEAD').exists() and (repo / 'HEAD (download)').exists()
+    r = _git_status(repo, tmp_path)
+    assert r.returncode != 0 and 'not a git repository' in r.stderr
+    assert not marker.exists()

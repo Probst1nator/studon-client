@@ -1133,6 +1133,43 @@ def _rename_reserved_in_tree(root: str) -> int:
     return renamed
 
 
+def _neutralise_git_dirs(root: str) -> int:
+    """Rename the HEAD file of every folder git would take for a repository; returns how many.
+
+    git treats a folder with a HEAD file plus an objects or refs folder as a (bare)
+    repository, whatever the folder is called, and runs the hooks and commands
+    of its config. A plain StudOn folder tree can have that layout too. HEAD is matched
+    case-insensitively and is renamed to 'HEAD (download)'; links are never followed.
+    """
+    renamed = 0
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        real_dirs = set()
+        for d in dirs:
+            try:
+                if stat_mod.S_ISDIR(os.lstat(os.path.join(dirpath, d)).st_mode):
+                    real_dirs.add(d.lower())
+            except OSError:
+                pass
+        if not real_dirs & {'objects', 'refs'}:
+            continue
+        for fn in files:
+            if fn.lower() != 'head':
+                continue
+            src = os.path.join(dirpath, fn)
+            target = os.path.join(dirpath, 'HEAD (download)')
+            n = 2
+            while os.path.lexists(target):
+                target = os.path.join(dirpath, f'HEAD (download) {n}')
+                n += 1
+            logger.warning(f"Renamed {src!r}: it makes {dirpath!r} look like a git repository.")
+            try:
+                os.rename(src, target)
+                renamed += 1
+            except OSError as e:
+                logger.warning(f"Could not rename {src!r}: {e}")
+    return renamed
+
+
 _BOT_CHECK_TITLE = re.compile(r"making sure you.{1,8}re not a bot", re.IGNORECASE)
 _bot_check_state = {"seen": False, "last_warned": 0.0}
 
@@ -1893,6 +1930,7 @@ def _clean_staged_tree(root: str, name: str) -> None:
     _remove_links_in_tree(root)
     _clear_exec_bits_in_tree(root)
     _rename_reserved_in_tree(root)
+    _neutralise_git_dirs(root)
     count, total = _count_tree(root)
     _check_archive_limits(count, total, name)
 
@@ -2972,6 +3010,7 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
     if total_files == 0:
         metadata_path = os.path.join(final_download_path, "METADATA.md")
         update_course_metadata(metadata_path, course_title, start_url, [], interactive_items)
+        _neutralise_git_dirs(final_download_path)
         return 0, 0, []
 
     num_downloaded, downloaded_files = download_all_files(start_url, all_files_to_download, session, course_title, final_download_path, interactive_items)
@@ -2986,6 +3025,7 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
                 if extract_archive(filepath):
                     num_extracted += 1
 
+    _neutralise_git_dirs(final_download_path)  # a downloaded folder tree can look like a repository
     return num_downloaded, num_extracted, downloaded_files
 
 # --- AUTO-UPDATER HELPER FUNCTIONS ---
