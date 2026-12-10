@@ -379,6 +379,16 @@ def test_download_folder_order(tmp_path, monkeypatch, sock_dir):
     assert D.download_folder_from_config(str(script_dir), {}) == "/from/env"
 
 
+def test_relative_download_folder_counts_from_the_script_folder(tmp_path, monkeypatch, sock_dir):
+    script_dir = tmp_path / "script"
+    script_dir.mkdir()
+    monkeypatch.delenv("STUDON_DOWNLOADS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert D.download_folder_from_config(str(script_dir), {}) == str(script_dir / "studon_downloads")
+    (script_dir / "config.json").write_text(json.dumps({"downloads_path": "dl"}))
+    assert D.download_folder_from_config(str(script_dir), {}) == str(script_dir / "dl")
+
+
 def test_recent_updates_all_course_and_since(downloads):
     everything = D.recent_updates(str(downloads))
     assert [e["path"] for e in everything["entries"]] == ["Alpha/a2.pdf", "Alpha/slides/a1.pdf", "Beta/b1.pdf"]

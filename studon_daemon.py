@@ -587,19 +587,23 @@ def read_tray_status() -> Dict[str, Any]:
 
 def download_folder_from_config(script_dir: str, tray: Optional[Dict[str, Any]] = None) -> str:
     """The download folder: STUDON_DOWNLOADS, else config.json next to the script,
-    else what the daemon wrote into tray_status.json."""
+    else what the daemon wrote into tray_status.json. A relative path counts from
+    the script folder, where the daemon runs, not from the caller's folder."""
+    def absolute(path: str) -> str:
+        return os.path.join(script_dir, os.path.expanduser(path))
+
     env = os.environ.get("STUDON_DOWNLOADS")
     if env:
-        return os.path.expanduser(env)
+        return absolute(env)
     try:
         with open(os.path.join(script_dir, "config.json"), encoding="utf-8") as fh:
             path = json.load(fh).get("downloads_path")
         if path:
-            return os.path.expanduser(path)
+            return absolute(path)
     except (OSError, ValueError, AttributeError):
         pass
     tray = tray if tray is not None else read_tray_status()
-    return os.path.expanduser(tray.get("downloads_path") or "studon_downloads")
+    return absolute(tray.get("downloads_path") or "studon_downloads")
 
 
 def login_state(tray: Dict[str, Any]) -> str:
