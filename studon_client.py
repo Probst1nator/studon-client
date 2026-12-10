@@ -7020,7 +7020,10 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
             continue
 
         sheet = clean_filename(entry.get("sheet", "")) or "Feedback"
-        target_path = feedback_root / course_name / sheet
+        # Both parts come from StudOn or the mail: no name that steers tools.
+        course_dir = _non_reserved_name(clean_filename(course_name) or "Kurs")
+        sheet = _non_reserved_name(sheet)
+        target_path = feedback_root / course_dir / sheet
         try:
             _safe_makedirs(str(feedback_root), str(target_path))
         except UnsafePathError as e:

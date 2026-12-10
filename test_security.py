@@ -1888,6 +1888,20 @@ def test_process_feedback_queue_never_fetches_an_invalid_url(tmp_path, monkeypat
     assert calls == []
 
 
+def test_feedback_folders_never_take_a_steering_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    monkeypatch.setattr(s, 'load_config', lambda: {})
+    monkeypatch.setattr(s, '_load_feedback_state',
+                        lambda: {'queue': [{'url': GOOD_EXC, 'sheet': '.claude'}], 'processed_message_ids': []})
+    monkeypatch.setattr(s, '_save_feedback_state', lambda st: None)
+    monkeypatch.setattr(s, '_resolve_course_name', lambda url, sess: ('.git', None))
+    monkeypatch.setattr(s, 'discover_feedback_files', lambda url, sess: [])
+    s._process_feedback_queue(object(), mark_seen=False)
+    made = [p.name for p in (tmp_path / 'Feedback').rglob('*')]
+    assert '.git' not in made and '.claude' not in made
+    assert '_git (download)' in made and '_claude (download)' in made
+
+
 # --- Round 4, item 4: the zip64 locator is read only at exactly eocd - 20 ---
 
 def test_zip_eocd_info_ignores_a_decoy_locator_in_the_comment(tmp_path):
