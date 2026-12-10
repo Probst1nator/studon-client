@@ -2011,3 +2011,82 @@ def test_zip_precheck_still_accepts_a_zip_with_comment(tmp_path):
         z.writestr('a.txt', 'x')
         z.comment = b'hello'
     s._check_zip_directory(str(zp), 'c.zip')
+
+
+# --- Round 5, item 2: names that steer tools never arrive from StudOn or archives ---
+
+_STEERING = ['.git', '.gitmodules', '.gitattributes', '.hg', '.svn', '.claude', 'CLAUDE.md',
+             'CLAUDE.local.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json', '.envrc', '.vscode',
+             '.idea', '.stignore', '.stfolder', '.stversions', '.direnv']
+
+
+def _components(root):
+    out = []
+    for d, dirs, files in os.walk(root):
+        out.extend(dirs + files)
+    return out
+
+
+@pytest.mark.parametrize('name', _STEERING + [n.upper() for n in _STEERING])
+def test_steering_names_are_renamed(name):
+    assert s._is_reserved_name(name)
+    assert not s._is_steering_name(s._non_reserved_name(name))
+    assert not s._is_reserved_name(s._non_reserved_name(name))
+
+
+def test_steering_rename_spelling():
+    assert s._non_reserved_name('.git') == '_git (download)'
+    assert s._non_reserved_name('CLAUDE.md') == 'CLAUDE (download).md'
+    assert s._non_reserved_name('.mcp.json') == '_mcp (download).json'
+
+
+def test_zip_with_dot_git_folder_is_not_a_repository(tmp_path, monkeypatch):
+    marker = tmp_path / 'MARKER'
+    course = tmp_path / 'dl' / 'Course'
+    course.mkdir(parents=True)
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path / 'dl'))
+    with zipfile.ZipFile(course / 'Blatt1.zip', 'w') as z:
+        z.writestr('.git/HEAD', 'ref: refs/heads/main\n')
+        z.writestr('.git/config', f'[core]\n\tfsmonitor = "echo ran > {marker}; false"\n')
+        z.writestr('.git/objects/info/x', '')
+        z.writestr('.git/refs/heads/x', '')
+        z.writestr('sub/.Claude/settings.json', '{}')
+        z.writestr('sub/claude.md', 'x')
+        z.writestr('aufgabe.txt', 'hi')
+    assert s.extract_all_archives(str(course)) == 1
+    ex = course / 'Blatt1'
+    assert not [c for c in _components(str(ex)) if s._is_steering_name(c)]
+    assert (ex / '_git (download)' / 'HEAD').exists()
+    assert (ex / 'sub' / 'claude (download).md').exists()
+    env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(tmp_path)}
+    r = subprocess.run(['git', 'status', '--short'], cwd=str(ex), capture_output=True,
+                       text=True, env=env)
+    assert r.returncode != 0 and 'not a git repository' in r.stderr
+    assert not marker.exists()
+
+
+def test_tar_with_steering_names_is_renamed(tmp_path):
+    course = tmp_path / 'Course'
+    course.mkdir()
+    with tarfile.open(course / 'a.tar', 'w') as t:
+        for n in ('x/.git/HEAD', 'AGENTS.md', '.envrc'):
+            data = b'x'
+            ti = tarfile.TarInfo(n)
+            ti.size = 1
+            t.addfile(ti, io.BytesIO(data))
+    assert s.extract_archive(str(course / 'a.tar'))
+    assert not [c for c in _components(str(course / 'a')) if s._is_steering_name(c)]
+
+
+def test_course_title_that_steers_tools_is_renamed(tmp_path):
+    for t in ('.git', '.CLAUDE', 'AGENTS.md', '.stfolder'):
+        p = s._course_folder_path(str(tmp_path), t)
+        assert p and not s._is_steering_name(os.path.basename(p))
+        assert not os.path.basename(p).startswith('.')
+
+
+def test_crawler_folder_named_dot_git_is_created_under_a_safe_name(tmp_path):
+    start = 'https://www.studon.fau.de/course'
+    page = _folder_page().replace('Week 1', '.git')
+    s.discover_items_recursive(start, str(tmp_path / 'C'), _FakeSession({start: page}), [])
+    assert [p.name for p in (tmp_path / 'C').iterdir()] == ['_git (download)']

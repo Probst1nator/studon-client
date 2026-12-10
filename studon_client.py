@@ -1078,26 +1078,48 @@ _RESERVED_NAMES = frozenset(n.lower() for n in (
 _RESERVED_PREFIXES = ('.studon_', '.metadata-', '.timetable_', '.belegungen_')
 
 
+# Names that steer other tools (git, editors, agents, Syncthing, direnv). Nothing from
+# StudOn or from an archive may arrive under one of these names, at any depth.
+_STEERING_NAMES = frozenset(n.lower() for n in (
+    '.git', '.gitmodules', '.gitattributes', '.hg', '.svn', '.claude', 'CLAUDE.md',
+    'CLAUDE.local.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json', '.envrc', '.vscode',
+    '.idea', '.stignore', '.stfolder', '.stversions', '.direnv',
+))
+
+
+def _is_steering_name(name: str) -> bool:
+    """True if *name* would steer a tool that reads the folder (case-insensitive)."""
+    return name.strip().lower() in _STEERING_NAMES
+
+
 def _is_reserved_name(name: str) -> bool:
-    """True if *name* is a file the tool manages itself (case-insensitive)."""
+    """True if *name* is a file the tool manages itself or a name that steers other tools."""
     low = name.strip().lower()
     return (low in _RESERVED_NAMES or low.startswith(_RESERVED_PREFIXES)
-            or bool(_PART_FILE_RE.match(name.strip())))
+            or low in _STEERING_NAMES or bool(_PART_FILE_RE.match(name.strip())))
 
 
 def _non_reserved_name(name: str) -> str:
-    """*name*, or 'METADATA (download).md' style when it is a tool-managed name."""
+    """*name*, or 'METADATA (download).md' style when it is a reserved name.
+
+    A steering name keeps its dot as an underscore: '.git' becomes '_git (download)'.
+    """
     if not _is_reserved_name(name):
         return name
+    if _is_steering_name(name) and name.strip().startswith('.'):
+        name = '_' + name.strip().lstrip('.')
     stem, ext = os.path.splitext(name.lstrip('.'))
     return f"{stem} (download){ext}"
 
 
 def _rename_reserved_in_tree(root: str) -> int:
-    """Rename every tool-managed name under *root*; returns how many were renamed."""
+    """Rename every reserved file and folder under *root*; returns how many were renamed.
+
+    Folders are renamed after their contents (bottom-up), so no path in use goes stale.
+    """
     renamed = 0
-    for dirpath, _dirs, files in os.walk(root):
-        for fn in files:
+    for dirpath, dirs, files in os.walk(root, topdown=False):
+        for fn in files + dirs:
             if _is_reserved_name(fn):
                 target = os.path.join(dirpath, _non_reserved_name(fn))
                 if os.path.lexists(target):  # never overwrite: pick a free name
@@ -1393,6 +1415,8 @@ def _course_folder_path(root: str, title: str) -> Optional[str]:
     name = clean_filename(title or '')
     if not name or name.startswith('..'):
         return None
+    if _is_steering_name(name):
+        name = _non_reserved_name(name)
     if _is_root_kept_name(name) and not os.path.isfile(os.path.join(root, name, 'METADATA.md')):
         name += COURSE_FOLDER_SUFFIX
     path = os.path.join(root, name)
@@ -2224,6 +2248,7 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
 
     def _enter_folder(url, name):
         if name:
+            name = _non_reserved_name(name)
             new_path = os.path.join(current_path, name)
             if debug:
                 print(f"   ↳ Entering folder: {name}")
