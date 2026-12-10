@@ -6547,12 +6547,27 @@ def _is_valid_feedback_url(url: object) -> bool:
     return isinstance(url, str) and _extract_studon_exc_url(url) == url
 
 
+_FEEDBACK_STR_FIELDS = ("message_id", "sheet", "imap_folder", "imap_uid")
+
+
+def _feedback_entry_fields_ok(entry: dict) -> bool:
+    """True when the fields the queue code uses as keys, names or counters have the right type."""
+    for k in _FEEDBACK_STR_FIELDS:
+        if entry.get(k) is not None and not isinstance(entry[k], str):
+            return False
+    attempts = entry.get("attempts")
+    return attempts is None or (isinstance(attempts, int) and not isinstance(attempts, bool))
+
+
 def _drop_invalid_feedback_entries(queue: object) -> list:
     """The queue entries whose url passes the exercise-URL gate; others are dropped with a warning."""
     kept = []
     for entry in queue if isinstance(queue, list) else []:
         if isinstance(entry, dict) and _is_valid_feedback_url(entry.get("url")):
-            kept.append(entry)
+            if _feedback_entry_fields_ok(entry):
+                kept.append(entry)
+            else:
+                logger.warning("Feedback queue: dropped an entry with a field of the wrong type.")
         else:
             shown = entry.get("url") if isinstance(entry, dict) else entry
             logger.warning(f"Feedback queue: dropped an entry with an invalid link: {str(shown)[:80]!r}")
@@ -6573,11 +6588,12 @@ def _load_feedback_state() -> dict:
             if "processed_message_ids" in data:
                 logger.warning("Feedback state: processed_message_ids is not a list; reset.")
             data["processed_message_ids"] = []
+        data["processed_message_ids"] = [m for m in data["processed_message_ids"] if isinstance(m, str)]
         if not isinstance(data.get("queue"), list) and "queue" in data:
             logger.warning("Feedback state: queue is not a list; reset.")
         data["queue"] = _drop_invalid_feedback_entries(data.get("queue"))
         return data
-    except (json.JSONDecodeError, OSError) as e:
+    except (ValueError, RecursionError, OSError) as e:  # ValueError covers JSON and UnicodeDecodeError
         logger.warning(f"Could not read feedback state file ({e}); starting fresh.")
         return {"processed_message_ids": [], "queue": []}
 

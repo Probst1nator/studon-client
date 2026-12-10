@@ -2439,3 +2439,36 @@ def test_rename_warning_names_the_original(tmp_path, caplog):
         assert s._rename_reserved_in_tree(str(tmp_path)) == 2
     assert "'.Cursorrules'" in caplog.text and "'.codex'" in caplog.text
     assert sorted(os.listdir(tmp_path)) == ['_Cursorrules (download)', '_codex (download)']
+
+
+# --- Round 6: feedback state file ----------------------------------------------------
+
+_FB_URL = 'https://www.studon.fau.de/studon/goto.php?target=exc_1'
+
+
+@pytest.mark.parametrize('raw', [b'{"queue":"\xff"}', b'[' * 200000 + b']' * 200000,
+                                 b'\xff\xfe', b'{', b''])
+def test_feedback_state_unreadable_files_start_fresh(tmp_path, monkeypatch, raw):
+    p = tmp_path / 'fb.json'
+    p.write_bytes(raw)
+    monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(p))
+    assert s._load_feedback_state() == {'processed_message_ids': [], 'queue': []}
+
+
+def test_feedback_state_keeps_only_string_message_ids(tmp_path, monkeypatch):
+    p = tmp_path / 'fb.json'
+    p.write_text(json.dumps({'processed_message_ids': ['<a@x>', {'a': 1}, 3, None, ['x']], 'queue': []}))
+    monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(p))
+    assert s._load_feedback_state()['processed_message_ids'] == ['<a@x>']
+
+
+def test_feedback_queue_drops_entries_with_wrong_field_types(tmp_path, monkeypatch):
+    p = tmp_path / 'fb.json'
+    good = {'url': _FB_URL, 'message_id': '<m@x>', 'sheet': 'Blatt 1', 'attempts': 1}
+    no_id = {'url': _FB_URL, 'message_id': None}
+    bad = [{'url': _FB_URL, 'message_id': [1]}, {'url': _FB_URL, 'message_id': {'a': 1}},
+           {'url': _FB_URL, 'sheet': 5}, {'url': _FB_URL, 'imap_uid': 7},
+           {'url': _FB_URL, 'attempts': 'x'}, {'url': _FB_URL, 'attempts': True}, 'text', 4]
+    p.write_text(json.dumps({'queue': [good, *bad, no_id]}))
+    monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(p))
+    assert s._load_feedback_state()['queue'] == [good, no_id]
