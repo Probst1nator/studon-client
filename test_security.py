@@ -1003,3 +1003,22 @@ def test_extract_exc_url_accepts_only_exercise_forms():
     assert ex(f'{base}goto.php?target=exc_1&x=../a') is None
     assert ex('https://www.studon.fau.de.evil.com/studon/go/exc/1/2') is None
     assert ex('http://www.studon.fau.de/studon/go/exc/1/2') is None
+
+
+# --- A download never overwrites a local file the history does not record for it ---
+
+def test_download_does_not_overwrite_an_unrecorded_local_file(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'IML'
+    (course / 'Sub').mkdir(parents=True)
+    mine = course / 'Sub' / 'notes.pdf'
+    mine.write_bytes(b'my own notes')
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=77'
+    files = [{'url': url, 'path': str(course / 'Sub'), 'name': 'Lecture', 'course_title': 'IML'}]
+    session = _FakeDownloadSession({url: ('notes.pdf', b'remote')})
+    _, downloaded = s.download_all_files(COURSE_URL, files, session,
+                                         course_title='IML', base_path=str(course))
+    assert mine.read_bytes() == b'my own notes'
+    assert len(downloaded) == 1 and downloaded[0] != str(mine)
+    assert open(downloaded[0], 'rb').read() == b'remote'

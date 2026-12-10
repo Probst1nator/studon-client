@@ -2017,9 +2017,16 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
 
             filepath: str = os.path.join(save_path, filename)
             owner = claimed_paths.get(os.path.abspath(filepath))
-            if owner and owner != file_url:
+            # A file that is on disk but that file_history does not record for this
+            # item is not ours (a hand-placed file, or one of another course item
+            # or another run): never overwrite it.
+            foreign_on_disk = (not owner and os.path.exists(filepath)
+                               and not (recorded and os.path.abspath(recorded) == os.path.abspath(filepath)))
+            if (owner and owner != file_url) or foreign_on_disk:
                 collided = filename
                 filepath = _disambiguate_filepath(filepath, expected_name, file_url, claimed_paths)
+                if os.path.exists(filepath):  # no free name left: .new, as for remote updates
+                    filepath += '.new'
                 filename = os.path.basename(filepath)
                 logger.warning(
                     f"Two StudOn items in {save_path} are both served as {collided!r}; "
