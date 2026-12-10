@@ -83,6 +83,7 @@ import re
 import email.utils
 import tempfile
 import shutil
+import ssl
 import subprocess
 import atexit
 import time
@@ -3036,6 +3037,7 @@ Usage:  /usr/bin/python3 _studon_tray.py <status_json_path>
 """
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -5729,7 +5731,8 @@ def fetch_feedback_emails(days_back: int = 30, verbose: bool = False) -> List[di
 
     new_entries: List[dict] = []
     try:
-        M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT)
+        M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT,
+                                ssl_context=ssl.create_default_context())
         M.login(email_addr, password)
     except (imaplib.IMAP4.error, OSError) as e:
         logger.error(f"FAUmail IMAP login failed: {e}")
@@ -5945,7 +5948,8 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
     M = None
     if mark_seen and email_addr and password:
         try:
-            M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT)
+            M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT,
+                                ssl_context=ssl.create_default_context())
             M.login(email_addr, password)
         except Exception as e:
             logger.warning(f"Could not connect to IMAP to mark messages seen: {e}")
@@ -6122,7 +6126,8 @@ def _run_install_imap() -> None:
 
     print("\nVerifying credentials...")
     try:
-        M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT)
+        M = imaplib.IMAP4_SSL(FAUMAIL_IMAP_HOST, FAUMAIL_IMAP_PORT,
+                                ssl_context=ssl.create_default_context())
         M.login(answer, password)
         M.select("INBOX")
         M.logout()

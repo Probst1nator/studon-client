@@ -849,3 +849,35 @@ def test_no_git_pull_machinery_left_and_update_never_runs_git(tmp_path, monkeypa
     monkeypatch.setattr(s.subprocess, 'run', boom)
     monkeypatch.setattr(s.subprocess, 'Popen', boom)
     s.update_all_courses(session=object())
+
+
+# --- IMAP connections verify the certificate and host name -------------------
+
+def test_imap_connections_pass_a_verifying_ssl_context(monkeypatch):
+    import ssl
+    calls = []
+
+    class FakeIMAP:
+        error = Exception
+
+        def __init__(self, *a, **kw):
+            calls.append(kw)
+            raise OSError('stop here')
+
+    monkeypatch.setattr(s.imaplib, 'IMAP4_SSL', FakeIMAP)
+    monkeypatch.setattr(s, 'load_config', lambda: {'imap_email': 'a@example.org'})
+    monkeypatch.setattr(s, '_get_imap_password', lambda e: 'pw')
+    monkeypatch.setattr(s, '_load_feedback_state',
+                        lambda: {'queue': [{'message_id': 'x'}]})
+    s.fetch_feedback_emails()
+    try:
+        s._process_feedback_queue(session=None, mark_seen=True)
+    except KeyError:
+        pass  # the synthetic queue entry has no url; the IMAP connect came first
+    monkeypatch.setattr('builtins.input', lambda *a: 'a@example.org')
+    monkeypatch.setattr(s.getpass, 'getpass', lambda *a: 'pw')
+    s._run_install_imap()
+    assert len(calls) == 3
+    for kw in calls:
+        ctx = kw['ssl_context']
+        assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
