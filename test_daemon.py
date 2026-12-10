@@ -341,6 +341,13 @@ def test_list_courses_reads_metadata_and_skips_feedback(downloads):
         ("Alpha", "11", "2026-10-22T10:00:00"), ("Beta", "22", "2026-10-18T08:30:00")]
 
 
+def test_list_courses_ignores_metadata_below_a_course_root(downloads):
+    # A METADATA.md from a download or an archive deeper in a course is not a course.
+    (downloads / "Beta" / "unpacked").mkdir()
+    _write_course(downloads / "Beta" / "unpacked", "inner", 44, "planted", "2026-10-01T00:00:00")
+    assert [c["folder"] for c in D.list_courses(str(downloads))] == ["Alpha", "Beta"]
+
+
 def test_read_lock_ignores_dead_pids(downloads):
     lock = downloads / ".studon_sync.lock"
     lock.write_text(json.dumps({"pid": os.getpid(), "holder": "gui", "acquired_at": "x"}))

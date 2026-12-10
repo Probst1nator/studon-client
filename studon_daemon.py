@@ -521,6 +521,10 @@ def list_courses(download_folder: str) -> List[Dict[str, Any]]:
     for root, _dirs, files in os.walk(base):
         if "METADATA.md" not in files or os.path.abspath(root) == base:
             continue
+        # Only a direct child of the download folder is a course root: a METADATA.md
+        # deeper down can come from a download or an archive (same rule as the client).
+        if os.path.dirname(os.path.abspath(root)) != base:
+            continue
         if os.sep + "Feedback" + os.sep in root + os.sep:
             continue
         meta_path = os.path.join(root, "METADATA.md")
