@@ -242,91 +242,6 @@ def test_extract_archive_extracts_safe_7z(tmp_path):
     assert (course / 'good' / 'notes' / 'x.txt').read_text() == 'hello7z'
 
 
-# --- F1: pull_git_repos must not run git inside attacker-controlled repos --
-
-def test_is_safe_git_remote():
-    assert s._is_safe_git_remote('https://github.com/u/r.git')
-    assert s._is_safe_git_remote('HTTPS://github.com/u/r.git')
-    assert not s._is_safe_git_remote('ext::sh -c "touch /tmp/x"')
-    assert not s._is_safe_git_remote('git@github.com:u/r.git')
-    assert not s._is_safe_git_remote('file:///etc')
-    assert not s._is_safe_git_remote('http://github.com/u/r.git')
-    assert not s._is_safe_git_remote('')
-
-
-def test_git_safe_flags_are_valid(tmp_path):
-    """The hardened -c flags must be accepted by git, not error out (128)."""
-    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
-    r = subprocess.run(['git'] + s._GIT_SAFE_FLAGS + ['config', '--get', 'core.bare'],
-                       cwd=tmp_path, capture_output=True, text=True)
-    assert r.returncode in (0, 1), r.stderr
-
-
-def test_pull_git_repos_does_not_execute_ext_remote(tmp_path):
-    """A repo whose origin uses the ext:: transport must never be fetched."""
-    downloads = tmp_path / 'downloads'
-    repo = downloads / 'course' / 'malicious'
-    repo.mkdir(parents=True)
-    sentinel = tmp_path / 'PWNED'
-    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-    evil = f'ext::sh -c "touch {sentinel}"'
-    subprocess.run(['git', 'remote', 'add', 'origin', evil], cwd=repo, check=True)
-    s.pull_git_repos(str(downloads))
-    assert not sentinel.exists(), "ext:: remote transport command was executed"
-
-
-def test_pull_git_repos_does_not_run_fsmonitor(tmp_path):
-    """A planted repo's malicious core.fsmonitor must not be executed.
-
-    core.fsmonitor runs as a command on git index operations (incl. git
-    pull), so a .git/config planted via an extracted archive is RCE.
-    """
-    downloads = tmp_path / 'downloads'
-    repo = downloads / 'course' / 'malicious'
-    repo.mkdir(parents=True)
-    sentinel = tmp_path / 'FSMON_PWNED'
-    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-    subprocess.run(['git', 'config', 'core.fsmonitor', f'touch {sentinel}'],
-                   cwd=repo, check=True)
-    # An https remote that resolves nowhere: takes the code down the
-    # `git pull` path without a successful fetch.
-    subprocess.run(['git', 'remote', 'add', 'origin',
-                    'https://127.0.0.1:1/nope.git'], cwd=repo, check=True)
-    s.pull_git_repos(str(downloads))
-    assert not sentinel.exists(), "core.fsmonitor command was executed"
-
-
-def _git(cwd, *args):
-    subprocess.run(['git', '-c', 'user.email=t@example.com', '-c', 'user.name=test',
-                    *args], cwd=str(cwd), check=True, capture_output=True)
-
-
-def test_pull_git_repos_skips_non_https_remote(tmp_path):
-    """A repo whose remote is a local path must be left untouched (not pulled)."""
-    upstream = tmp_path / 'up.git'
-    subprocess.run(['git', 'init', '-q', '--bare', str(upstream)], check=True)
-    seed = tmp_path / 'seed'
-    subprocess.run(['git', 'clone', '-q', str(upstream), str(seed)], check=True)
-    _git(seed, 'commit', '--allow-empty', '-q', '-m', 'one')
-    _git(seed, 'push', '-q', 'origin', 'HEAD')
-
-    downloads = tmp_path / 'downloads'
-    downloads.mkdir()
-    repo = downloads / 'lecture'
-    subprocess.run(['git', 'clone', '-q', str(upstream), str(repo)], check=True)
-
-    _git(seed, 'commit', '--allow-empty', '-q', '-m', 'two')
-    _git(seed, 'push', '-q', 'origin', 'HEAD')
-
-    def head():
-        return subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'],
-                              capture_output=True, text=True).stdout.strip()
-
-    before = head()
-    s.pull_git_repos(str(downloads))
-    assert head() == before, "repo with a local (non-https) remote was pulled"
-
-
 # --- F4: feedback emails must come from a fau.de sender -------------------
 
 def test_feedback_email_genuine_requires_fau_sender():
@@ -345,40 +260,6 @@ def test_feedback_email_genuine_requires_subject():
 
 
 # === 2026-05 follow-up review (F-01) =========================================
-
-# --- F-01: pull_git_repos must refuse repos whose config/attributes run code ---
-# _GIT_SAFE_FLAGS neutralises ext::/file/fsmonitor/hooks but NOT a
-# .gitattributes-assigned smudge/clean filter driver — that still runs a
-# command on checkout and cannot be pre-empted by a `-c` flag (attacker-named).
-
-def test_git_repo_unsafe_when_gitattributes_assigns_filter(tmp_path):
-    """A .gitattributes filter driver is RCE on `git pull` (runs on checkout)."""
-    repo = tmp_path / 'repo'
-    (repo / '.git').mkdir(parents=True)
-    (repo / '.git' / 'config').write_text('[core]\n\tbare = false\n')
-    (repo / '.gitattributes').write_text('* filter=pwn\n')
-    assert s._git_repo_is_safe_to_pull(str(repo)) is False
-
-
-def test_git_repo_unsafe_when_config_declares_filter_driver(tmp_path):
-    """A [filter "x"] section in .git/config (smudge runs a command) is unsafe."""
-    repo = tmp_path / 'repo'
-    (repo / '.git').mkdir(parents=True)
-    (repo / '.git' / 'config').write_text(
-        '[core]\n[filter "pwn"]\n\tsmudge = touch /tmp/pwned\n')
-    assert s._git_repo_is_safe_to_pull(str(repo)) is False
-
-
-def test_git_repo_safe_when_config_is_minimal(tmp_path):
-    """A plain repo (core + https remote + branch) carries no code-exec vector."""
-    repo = tmp_path / 'repo'
-    (repo / '.git').mkdir(parents=True)
-    (repo / '.git' / 'config').write_text(
-        '[core]\n\trepositoryformatversion = 0\n'
-        '[remote "origin"]\n\turl = https://github.com/u/r.git\n'
-        '[branch "main"]\n\tremote = origin\n')
-    assert s._git_repo_is_safe_to_pull(str(repo)) is True
-
 
 # --- F-03: the clipboard/TUI URL gate must be host-based, not a substring test ---
 
@@ -949,3 +830,22 @@ def test_parse_timetable_html_extracts_entry():
 
 def test_parse_timetable_html_empty_returns_none():
     assert s._parse_timetable_html('<html><body>nothing</body></html>') is None
+
+
+# --- The tool never runs git in downloaded content ----------------------------
+
+def test_no_git_pull_machinery_left_and_update_never_runs_git(tmp_path, monkeypatch):
+    """A repo planted in the download tree is never touched: no pull function exists
+    and update_all_courses starts no subprocess."""
+    assert not hasattr(s, 'pull_git_repos')
+    assert not hasattr(s, '_git_repo_is_safe_to_pull')
+    repo = tmp_path / 'course' / 'planted'
+    (repo / '.git').mkdir(parents=True)
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+
+    def boom(*a, **k):
+        raise AssertionError('git or any subprocess must not run')
+
+    monkeypatch.setattr(s.subprocess, 'run', boom)
+    monkeypatch.setattr(s.subprocess, 'Popen', boom)
+    s.update_all_courses(session=object())

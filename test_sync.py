@@ -533,11 +533,7 @@ def test_bot_check_after_a_synced_course_returns_that_course_s_files(tmp_path, m
             return 1, 0, [os.path.join(folder, "new.pdf")]
         raise s.BotCheckError(url)
 
-    def no_git_pull(folder):
-        raise AssertionError("a stopped run must not go on to the git pulls")
-
     monkeypatch.setattr(s, "process_single_url", process)
-    monkeypatch.setattr(s, "pull_git_repos", no_git_pull)
 
     result = s.update_all_courses(session=_BotCheckSession())
 

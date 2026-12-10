@@ -2120,163 +2120,6 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
 
     return num_downloaded, num_extracted, downloaded_files
 
-# --- GIT REPO MAINTENANCE ---
-
-# Hardened git invocation. A .git/ directory can reach the download folder via
-# a downloaded/extracted archive or via Syncthing; running git inside an
-# attacker-controlled repo is RCE. These -c flags neutralise the config-driven
-# command-execution vectors (ext:: transport, fsmonitor, repo hooks).
-_GIT_SAFE_FLAGS = [
-    '-c', 'protocol.ext.allow=never',
-    '-c', 'protocol.file.allow=never',
-    '-c', 'core.fsmonitor=',
-    '-c', 'core.hooksPath=/dev/null',
-]
-
-
-def _is_safe_git_remote(url: str) -> bool:
-    """True only for plain https:// remotes.
-
-    Blocks the ext:: transport (arbitrary command execution), file:// and
-    local paths, scp-style git@host:path, and anything else that could run
-    code or reach the local filesystem when git fetches from the repo.
-    """
-    if not isinstance(url, str):
-        return False
-    return url.strip().lower().startswith('https://')
-
-
-# Config / .gitattributes tokens that turn a `git pull` into code execution.
-# _GIT_SAFE_FLAGS neutralises ext::/file transports, fsmonitor and hooks, but a
-# .gitattributes-assigned clean/smudge filter driver still runs a command on
-# checkout and cannot be pre-empted by a `-c` flag (its name is attacker-chosen).
-_GIT_UNSAFE_CONFIG_TOKENS = (
-    '[filter ', '[diff ', 'fsmonitor', 'hookspath', 'sshcommand',
-    'pager', 'command', '[include', 'helper',
-)
-
-
-def _git_repo_is_safe_to_pull(repo_root: str) -> bool:
-    """True only if the repo carries no config or attributes that make a
-    `git pull` execute a command.
-
-    A repo found in the download tree is untrusted — it can arrive via an
-    extracted archive or Syncthing. _GIT_SAFE_FLAGS covers the config keys it
-    can override with `-c`; this gate refuses what it cannot, notably a
-    .gitattributes-assigned filter/diff driver (the driver name is attacker-
-    chosen, so no fixed `-c` flag neutralises it). A refused repo is skipped;
-    the user can still pull it by hand if they trust it.
-    """
-    git_dir = os.path.join(repo_root, '.git')
-    if not os.path.isdir(git_dir):
-        return False
-    try:
-        cfg = os.path.join(git_dir, 'config')
-        if os.path.exists(cfg):
-            with open(cfg, 'r', errors='replace') as fh:
-                text = fh.read().lower()
-            if any(tok in text for tok in _GIT_UNSAFE_CONFIG_TOKENS):
-                return False
-        attr_files = [os.path.join(git_dir, 'info', 'attributes')]
-        for root, dirs, files in os.walk(repo_root):
-            if '.git' in dirs:
-                dirs.remove('.git')
-            if '.gitattributes' in files:
-                attr_files.append(os.path.join(root, '.gitattributes'))
-        for attr in attr_files:
-            if not os.path.exists(attr):
-                continue
-            with open(attr, 'r', errors='replace') as fh:
-                atext = fh.read().lower()
-            if 'filter=' in atext or 'diff=' in atext:
-                return False
-    except OSError:
-        return False
-    return True
-
-
-def pull_git_repos(base_folder: str) -> Tuple[int, int]:
-    """
-    Walk base_folder, find git repos, and fast-forward any that have a plain
-    https remote. Returns (pulled_count, failed_count).
-
-    Security: a repo found here is untrusted input — it can arrive via a
-    downloaded/extracted archive or via Syncthing, and running git inside an
-    attacker-controlled repo is remote code execution. So a repo is touched
-    only when its origin remote is a plain https URL; git runs with hardened
-    flags (_GIT_SAFE_FLAGS); updates are restricted to fast-forwards (no
-    rebase, no merge driver); and there is no move-aside + re-clone fallback.
-    """
-    if not shutil.which('git'):
-        logger.debug("git not found in PATH — skipping repo pulls")
-        return 0, 0
-
-    git_env = os.environ.copy()
-    git_env['GIT_TERMINAL_PROMPT'] = '0'  # never block on a credential prompt
-
-    pulled = 0
-    failed = 0
-
-    for root, dirs, _ in os.walk(base_folder):
-        if '.git' not in dirs:
-            continue
-        dirs.remove('.git')  # don't recurse inside .git
-        rel = os.path.relpath(root, base_folder)
-        print(f"  git  {rel}", end='', flush=True)
-
-        # Refuse repos whose config/attributes can run a command on `git pull`
-        # (filter drivers, hooks, *Command keys) before invoking git at all.
-        if not _git_repo_is_safe_to_pull(root):
-            print("  — skipped (declares hooks/filters/command config)")
-            logger.warning(f"Skipping git repo {root}: .git config/attributes "
-                           f"declare a code-execution vector; pull manually if trusted.")
-            continue
-
-        # Read the remote URL with a plain config read (no transport, no
-        # hooks, no index refresh) and refuse anything that is not https.
-        try:
-            url_result = subprocess.run(
-                ['git'] + _GIT_SAFE_FLAGS + ['config', '--get', 'remote.origin.url'],
-                cwd=root, capture_output=True, text=True, timeout=15, env=git_env,
-            )
-        except Exception as e:
-            print(f"  — skipped ({e})")
-            failed += 1
-            continue
-
-        remote_url = url_result.stdout.strip()
-        if not _is_safe_git_remote(remote_url):
-            print("  — skipped (no plain-https remote)")
-            logger.info(f"Skipping git repo {root}: remote {remote_url!r} is not a plain https URL.")
-            continue
-
-        try:
-            result = subprocess.run(
-                ['git'] + _GIT_SAFE_FLAGS + ['pull', '--ff-only'],
-                cwd=root, capture_output=True, text=True, timeout=60, env=git_env,
-            )
-            if result.returncode == 0:
-                lines = result.stdout.strip().splitlines()
-                summary = lines[-1] if lines else 'ok'
-                print(f"  — {summary}")
-                logger.info(f"git pull ok: {root}")
-                pulled += 1
-            else:
-                err = (result.stderr.strip() or result.stdout.strip())[:80]
-                print(f"  — failed: {err}")
-                logger.warning(f"git pull failed in {root}: {err}")
-                failed += 1
-        except subprocess.TimeoutExpired:
-            print("  — timed out")
-            logger.warning(f"git pull timed out in {root}")
-            failed += 1
-        except Exception as e:
-            print(f"  — error: {e}")
-            logger.warning(f"git pull error in {root}: {e}")
-            failed += 1
-
-    return pulled, failed
-
 # --- AUTO-UPDATER HELPER FUNCTIONS ---
 
 def can_access_studon() -> bool:
@@ -2792,8 +2635,6 @@ def update_all_courses(debug: bool = False, session: Optional[requests.Session] 
 
         total_downloaded = 0
         total_extracted = 0
-        total_git_pulled = 0
-        total_git_failed = 0
         successful_courses = 0
         session_expired = False
         bot_blocked = False
@@ -2840,20 +2681,11 @@ def update_all_courses(debug: bool = False, session: Optional[requests.Session] 
                       f"file{'s' if total_downloaded != 1 else ''} downloaded.")
             return False, total_downloaded, total_extracted, session_expired, all_downloaded_files
 
-        # Pull all git repos in the entire downloads folder (catches repos not inside any tracked course)
-        git_pulled, git_failed = pull_git_repos(DOWNLOAD_FOLDER)
-        total_git_pulled += git_pulled
-        total_git_failed += git_failed
-
         parts = []
         if total_downloaded:
             parts.append(f"{total_downloaded} new file{'s' if total_downloaded != 1 else ''} downloaded")
         if total_extracted:
             parts.append(f"{total_extracted} extracted")
-        if total_git_pulled:
-            parts.append(f"{total_git_pulled} repo{'s' if total_git_pulled != 1 else ''} pulled")
-        if total_git_failed:
-            parts.append(f"{total_git_failed} git pull error{'s' if total_git_failed != 1 else ''}")
         print("Done." + (f" {', '.join(parts)}." if parts else " Nothing new."))
 
         return successful_courses > 0, total_downloaded, total_extracted, False, all_downloaded_files
