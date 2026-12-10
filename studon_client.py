@@ -1498,6 +1498,7 @@ def extract_archive(archive_path: str) -> bool:
                     logger.warning(f"Refusing ZIP {filename}: {len(unsafe)} member(s) "
                                    f"escape the extraction dir, e.g. {unsafe[0]!r}")
                     print(f"      ❌ Refused unsafe ZIP {filename} (path traversal).")
+                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
                     return False
                 infos = zip_ref.infolist()
                 _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
@@ -1516,6 +1517,7 @@ def extract_archive(archive_path: str) -> bool:
             if py7zr is None:
                 print(f"      ⚠️ Skipping 7z file (py7zr not installed): {filename}")
                 print(f"         Install it with: pip install py7zr")
+                _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
                 return False
             print(f"      📦 Extracting 7z: {filename}")
             with py7zr.SevenZipFile(archive_path, 'r') as archive:
@@ -1525,6 +1527,7 @@ def extract_archive(archive_path: str) -> bool:
                     logger.warning(f"Refusing 7z {filename}: {len(unsafe)} member(s) "
                                    f"escape the extraction dir, e.g. {unsafe[0]!r}")
                     print(f"      ❌ Refused unsafe 7z {filename} (path traversal).")
+                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
                     return False
                 entries = archive.list()
                 _check_archive_limits(len(entries),
@@ -3844,7 +3847,11 @@ def _launch_tray(login_url: Optional[str] = None) -> None:
     env.update(login_env)
     # The desktop login exports DISPLAY or WAYLAND_DISPLAY into the user manager. The
     # @reboot cron line's own DISPLAY=:0 does not count: before the login GTK aborts.
-    if not (login_env.get("WAYLAND_DISPLAY") or login_env.get("DISPLAY")):
+    # Started from inside the desktop session (a terminal there, or a host without
+    # systemd): the process's own WAYLAND_DISPLAY or XAUTHORITY shows that.
+    own = os.environ
+    if not (login_env.get("WAYLAND_DISPLAY") or login_env.get("DISPLAY")
+            or own.get("WAYLAND_DISPLAY") or own.get("XAUTHORITY")):
         return  # no desktop login yet; the daemon retries later
     if not _ensure_tray_script():
         return

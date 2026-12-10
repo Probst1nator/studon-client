@@ -1204,6 +1204,8 @@ def test_tray_starts_only_after_the_desktop_login(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "_notify_env", lambda: {"DISPLAY": ":0"})
     monkeypatch.setattr(s.subprocess, "Popen", lambda argv, **kw: started.append(kw["env"]) or object())
     # Before the login: only the cron line's DISPLAY, nothing in the user manager.
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XAUTHORITY", raising=False)
     monkeypatch.setattr(s, "_graphical_session_env", lambda: {})
     s._launch_tray()
     assert started == []
@@ -1435,3 +1437,31 @@ def test_dry_run_debug_html_goes_to_a_temp_dir(tmp_path, monkeypatch):
     # a real run keeps writing the dump into the download folder
     s.discover_items_recursive(start, str(dl / 'C'), _FakeSession({start: _folder_page()}), [], debug=True)
     assert any(f.startswith('debug_discovery_') for f in os.listdir(dl))
+
+
+def test_tray_starts_from_a_session_terminal_without_systemd(monkeypatch):
+    started = []
+    monkeypatch.setattr(s, "_tray_proc", None)
+    monkeypatch.setattr(s, "_tray_closed", lambda: False)
+    monkeypatch.setattr(s, "_has_display", lambda: True)
+    monkeypatch.setattr(s, "_system_python_has_appindicator", lambda: True)
+    monkeypatch.setattr(s, "_ensure_tray_script", lambda: True)
+    monkeypatch.setattr(s, "_write_tray_status", lambda **kw: None)
+    monkeypatch.setattr(s, "_read_tray_status", lambda: {})
+    monkeypatch.setattr(s, "_notify_env", lambda: {"DISPLAY": ":0"})
+    monkeypatch.setattr(s, "_graphical_session_env", lambda: {})
+    monkeypatch.setattr(s.subprocess, "Popen", lambda argv, **kw: started.append(1) or object())
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("XAUTHORITY", "/nonexistent/xauth")
+    s._launch_tray()
+    assert started == [1]
+
+
+def test_refused_unsafe_zip_leaves_no_empty_folder(tmp_path):
+    course = tmp_path / "Course"
+    course.mkdir()
+    archive = course / "evil.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("../escape.txt", "x")
+    assert s.extract_archive(str(archive)) is False
+    assert not (course / "evil").exists()
