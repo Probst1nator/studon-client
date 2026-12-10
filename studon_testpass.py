@@ -14,6 +14,7 @@ text of its answer block with the inputs written out.
 """
 import html as _html
 import re
+from html.parser import HTMLParser
 from typing import Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
@@ -298,34 +299,139 @@ def parse_question(html: str, image_ref: Callable[[str], str] = lambda url: url)
     }
 
 
+# --- HTML allowlist ----------------------------------------------------------------
+
+_ALLOWED_TAGS = frozenset((
+    'p', 'br', 'b', 'i', 'em', 'strong', 'u', 'sub', 'sup', 'ul', 'ol', 'li',
+    'table', 'thead', 'tbody', 'tr', 'td', 'th', 'span', 'div', 'img', 'code', 'pre',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6'))
+_VOID_TAGS = frozenset(('br', 'img'))
+# Tags whose content is dropped with them. Any other tag outside the allowlist
+# is dropped alone and its text stays.
+_DROP_WITH_CONTENT = frozenset((
+    'script', 'style', 'iframe', 'object', 'embed', 'template', 'noscript', 'svg',
+    'math', 'button', 'select', 'textarea', 'title', 'head', 'applet', 'frameset'))
+_DATA_IMAGE = re.compile(r'^data:image/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]*$', re.IGNORECASE)
+
+
+def _safe_img_src(src: str) -> Optional[str]:
+    """*src* if it is a local relative path or a data:image URL, else None."""
+    src = (src or '').strip()
+    if not src or any(ord(c) < 32 or c in '<>"\'`\\' for c in src):
+        return None
+    if _DATA_IMAGE.match(src):
+        return src
+    if src.lower().startswith('data:') or re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*:', src):
+        return None  # any other scheme (http, https, file, javascript, ...)
+    if src.startswith(('/', '//')) or '..' in src.split('/') or src.startswith('#'):
+        return None
+    return src
+
+
+class _AllowlistSanitizer(HTMLParser):
+    """Rebuilds HTML from the allowlist alone: tags above, `src` on img, colspan/rowspan on cells."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out: List[str] = []
+        self.stack: List[str] = []
+        self.skip: Optional[str] = None  # name of the drop-with-content tag we are inside
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            if tag == self.skip:
+                self.skip_depth += 1
+            return
+        if tag in _DROP_WITH_CONTENT:
+            self.skip, self.skip_depth = tag, 1
+            return
+        if tag not in _ALLOWED_TAGS:
+            return
+        kept = ''
+        if tag == 'img':
+            src = _safe_img_src(dict(attrs).get('src') or '')
+            if src is None:
+                return  # an image without a safe source is dropped whole
+            kept = f' src="{_html.escape(src, quote=True)}"'
+        elif tag in ('td', 'th'):
+            for name, value in attrs:
+                if name in ('colspan', 'rowspan') and (value or '').strip().isdigit():
+                    kept += f' {name}="{int(value.strip())}"'
+        self.out.append(f'<{tag}{kept}>')
+        if tag not in _VOID_TAGS:
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip:
+                self.skip_depth -= 1
+                if self.skip_depth == 0:
+                    self.skip = None
+            return
+        if tag in _ALLOWED_TAGS and tag not in _VOID_TAGS and tag in self.stack:
+            while self.stack:
+                top = self.stack.pop()
+                self.out.append(f'</{top}>')
+                if top == tag:
+                    break
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(_html.escape(data, quote=False))
+
+    # Comments, declarations, processing instructions and CDATA are dropped.
+    def handle_comment(self, data):
+        pass
+
+    def handle_decl(self, decl):
+        pass
+
+    def handle_pi(self, data):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+    def result(self) -> str:
+        while self.stack:
+            self.out.append(f'</{self.stack.pop()}>')
+        return ''.join(self.out)
+
+
+def sanitize_html(fragment: str) -> str:
+    """The fragment rebuilt from the allowlist: no scripts, event handlers, styles, classes, links or forms."""
+    parser = _AllowlistSanitizer()
+    parser.feed(fragment or '')
+    parser.close()
+    return parser.result()
+
+
 def _html_fragment(before, q, after, image_ref, def_ids, term_ids, pairs) -> str:
-    """The question as StudOn shows it: inputs disabled, scripts gone, images local."""
+    """The question as StudOn shows it, rebuilt through the allowlist (images local, no form controls)."""
     blocks = before + [q] + after
     for block in blocks:
         for img in block.find_all('img'):
             if _is_content_image(img):
                 img['src'] = image_ref(_full_size(img['src']))
-                for attr in ('width', 'height', 'style'):
-                    img.attrs.pop(attr, None)
             else:
                 img.decompose()
-        for a in block.find_all(class_='ilc_qimgd_ImageDetailsLink'):
-            a.unwrap()
-        for el in block.find_all(['input', 'select', 'textarea']):
-            el['disabled'] = 'disabled'
-        for el in block.find_all(['script', 'button']):
-            el.decompose()
-        for c in block.find_all(string=lambda s: isinstance(s, Comment)):
-            c.extract()
     for el in q.find_all('div', attrs={'data-type': 'definition'}):
-        el.insert(0, BeautifulSoup(f'<span class="tag">{def_ids.get(el["data-id"], "")}</span>', 'html.parser'))
+        el.insert(0, BeautifulSoup(f'<b>{_html.escape(def_ids.get(el["data-id"], ""))}</b> ', 'html.parser'))
     for el in q.find_all('div', attrs={'data-type': 'term'}):
-        el.insert(0, BeautifulSoup(f'<span class="tag">{term_ids.get(el["data-id"], "")}</span>', 'html.parser'))
+        el.insert(0, BeautifulSoup(f'<b>{_html.escape(term_ids.get(el["data-id"], ""))}</b> ', 'html.parser'))
+    safe = sanitize_html(''.join(str(b) for b in blocks))
     extra = ''
     if pairs:
-        rows = ''.join(f'<tr><td>{def_ids.get(d, d)}</td><td>← {term_ids.get(t, t)}</td></tr>' for d, t in pairs)
+        rows = ''.join(f'<tr><td>{_html.escape(def_ids.get(d, d))}</td>'
+                       f'<td>← {_html.escape(term_ids.get(t, t))}</td></tr>' for d, t in pairs)
         extra = f'<p class="note">Deine Zuordnung:</p><table class="pairs">{rows}</table>'
-    return ''.join(str(b) for b in blocks) + extra
+    return safe + extra
 
 
 # --- output ----------------------------------------------------------------------
