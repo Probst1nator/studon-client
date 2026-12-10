@@ -1691,7 +1691,7 @@ def _interactive_for_metadata(found: List[Dict[str, str]], course_folder: str) -
     return items
 
 
-def discover_items_recursive(page_url: str, current_path: str, session: requests.Session, file_list: List[Dict[str, str]], course_title: Optional[str] = None, debug: bool = False, _visited: Optional[set] = None, interactive_list: Optional[List[Dict[str, str]]] = None) -> None:
+def discover_items_recursive(page_url: str, current_path: str, session: requests.Session, file_list: List[Dict[str, str]], course_title: Optional[str] = None, debug: bool = False, _visited: Optional[set] = None, interactive_list: Optional[List[Dict[str, str]]] = None, create_folders: bool = True) -> None:
     """
     Recursively scans StudOn pages, identifying files and folders.
     Supports classic ILIAS (il_ContainerListItem) and ILIAS 7+ (il-std-item, goto.php).
@@ -1755,8 +1755,9 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
             new_path = os.path.join(current_path, name)
             if debug:
                 print(f"   ↳ Entering folder: {name}")
-            os.makedirs(new_path, exist_ok=True)
-            discover_items_recursive(url, new_path, session, file_list, course_title, debug, _visited, interactive_list)
+            if create_folders:  # a dry run or preview must leave the tree unchanged
+                os.makedirs(new_path, exist_ok=True)
+            discover_items_recursive(url, new_path, session, file_list, course_title, debug, _visited, interactive_list, create_folders)
 
     NAV_TEXTS = {'home', 'back', 'up', 'zurück', 'startseite', 'zur übersicht', 'breadcrumb'}
 
@@ -6682,7 +6683,7 @@ def _print_discovery_preview(url: str, session: requests.Session, base_path: str
 
     all_files: List[Dict[str, str]] = []
     found_interactive: List[Dict[str, str]] = []
-    discover_items_recursive(url, dest, session, all_files, course_title, debug=debug, interactive_list=found_interactive)
+    discover_items_recursive(url, dest, session, all_files, course_title, debug=debug, interactive_list=found_interactive, create_folders=False)
 
     if found_interactive:
         print("\n  On StudOn only, not downloaded (tests, exercises, forums, plugins):")

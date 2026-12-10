@@ -1161,3 +1161,29 @@ def test_mcp_sync_course_defaults_to_not_interactive():
     import studon_mcp
     fn = getattr(studon_mcp.sync_course, 'fn', studon_mcp.sync_course)
     assert inspect.signature(fn).parameters['interactive'].default is False
+
+
+# --- A dry run or preview leaves the download tree unchanged ---------------------------
+
+def _folder_page():
+    return ('<html><body><h1>Course</h1>'
+            '<a href="https://www.studon.fau.de/studon/ilias.php?cmd=view&ref_id=42">Week 1</a>'
+            '</body></html>')
+
+
+def test_preview_does_not_create_folders(tmp_path):
+    start = 'https://www.studon.fau.de/course'
+    sess = _FakeSession({start: _folder_page()})
+    files = []
+    s.discover_items_recursive(start, str(tmp_path / 'C'), sess, files, create_folders=False)
+    assert len(sess.requested) == 2  # the folder link was followed
+    assert list(tmp_path.iterdir()) == []
+
+    s._print_discovery_preview(start, sess, str(tmp_path))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_real_run_still_creates_folders(tmp_path):
+    start = 'https://www.studon.fau.de/course'
+    s.discover_items_recursive(start, str(tmp_path / 'C'), _FakeSession({start: _folder_page()}), [])
+    assert (tmp_path / 'C' / 'Week 1').is_dir()
