@@ -644,11 +644,23 @@ class TrackedCourse:
     timetable_titles: List[str]
 
 
+def _is_course_root(folder: str, base_folder: str) -> bool:
+    """True if *folder* is a course folder: a direct child of the download root.
+
+    Courses live at <download root>/<course title>/METADATA.md. A METADATA.md deeper
+    in a course's tree (inside a download, an extracted archive, a Feedback folder)
+    was not written by the tool as a course root and is never read as one.
+    """
+    return os.path.dirname(os.path.abspath(folder)) == os.path.abspath(base_folder)
+
+
 def _discover_tracked_courses(base_folder: str) -> List[TrackedCourse]:
     """Scan METADATA.md files and load the data needed for bucket resolution."""
     tracked: List[TrackedCourse] = []
     for root, _dirs, files in os.walk(base_folder):
         if "METADATA.md" not in files:
+            continue
+        if not _is_course_root(root, base_folder):
             continue
         # Skip Feedback subfolders — they're per-submission, not courses.
         if os.sep + "Feedback" + os.sep in root + os.sep:
@@ -906,6 +918,9 @@ def find_all_metadata_files(base_folder: str) -> List[Tuple[str, str, str]]:
         if "METADATA.md" not in files:
             continue
         metadata_path = os.path.join(root, "METADATA.md")
+        if os.path.abspath(root) != base_folder_abs and not _is_course_root(root, base_folder):
+            logger.debug(f"Ignoring METADATA.md below a course folder: {metadata_path}")
+            continue
         if os.path.abspath(root) == base_folder_abs:
             logger.warning(
                 f"Ignoring stray METADATA.md at download-folder root: {metadata_path}. "
@@ -996,6 +1011,43 @@ def clean_filename(name: str) -> str:
     if cleaned in ('.', '..'):
         return ''
     return cleaned
+
+# Names the tool writes and reads itself. A download or an archive member with one of
+# these names would replace tool state or plant a fake course, so it gets a suffix.
+_RESERVED_NAMES = frozenset(n.lower() for n in (
+    'METADATA.md', 'RECENT_UPDATES.md', 'Link to StudOn.html',
+    '.lecture_sync_state.json', 'timetable.md', 'Modulplan.md', 'Belegungen.md',
+    'Belegungen.json', 'Belegungen_changes.log', 'Reconciliation.md',
+    'Reconciliation.json', 'pruefungen.md', 'studon_bescheinigungen.log',
+))
+_RESERVED_PREFIXES = ('.studon_', '.metadata-', '.timetable_', '.belegungen_')
+
+
+def _is_reserved_name(name: str) -> bool:
+    """True if *name* is a file the tool manages itself (case-insensitive)."""
+    low = name.strip().lower()
+    return low in _RESERVED_NAMES or low.startswith(_RESERVED_PREFIXES)
+
+
+def _non_reserved_name(name: str) -> str:
+    """*name*, or 'METADATA (download).md' style when it is a tool-managed name."""
+    if not _is_reserved_name(name):
+        return name
+    stem, ext = os.path.splitext(name.lstrip('.'))
+    return f"{stem} (download){ext}"
+
+
+def _rename_reserved_in_tree(root: str) -> int:
+    """Rename every tool-managed name under *root*; returns how many were renamed."""
+    renamed = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            if _is_reserved_name(fn):
+                os.replace(os.path.join(dirpath, fn),
+                           os.path.join(dirpath, _non_reserved_name(fn)))
+                renamed += 1
+    return renamed
+
 
 _BOT_CHECK_TITLE = re.compile(r"making sure you.{1,8}re not a bot", re.IGNORECASE)
 _bot_check_state = {"seen": False, "last_warned": 0.0}
@@ -1227,12 +1279,14 @@ def extract_archive(archive_path: str) -> bool:
                     print(f"      ❌ Refused unsafe ZIP {filename} (path traversal).")
                     return False
                 zip_ref.extractall(extract_dir)
+            _rename_reserved_in_tree(extract_dir)
             return True
 
         elif archive_path.endswith(('.tar', '.tar.gz', '.tar.bz2', '.tgz', '.tbz2')):
             print(f"      📦 Extracting TAR: {filename}")
             with tarfile.open(archive_path, 'r:*') as tar_ref:
                 _safe_tar_extract(tar_ref, extract_dir)
+            _rename_reserved_in_tree(extract_dir)
             return True
 
         elif archive_path.endswith('.7z'):
@@ -1250,6 +1304,7 @@ def extract_archive(archive_path: str) -> bool:
                     print(f"      ❌ Refused unsafe 7z {filename} (path traversal).")
                     return False
                 archive.extractall(extract_dir)
+            _rename_reserved_in_tree(extract_dir)
             return True
 
     except Exception as e:
@@ -1849,7 +1904,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
     for i, file_info in enumerate(files_to_download):
         file_url: str = file_info['url']
         save_path: str = file_info['path']
-        expected_name: str = file_info.get('name', 'unknown_file')
+        expected_name: str = _non_reserved_name(file_info.get('name', 'unknown_file'))
 
         logger.debug(f"   ({i+1}/{len(files_to_download)}) Checking: {expected_name}")
 
@@ -1942,6 +1997,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
             # Ensure filename has a proper extension if missing
             if '.' not in filename:
                 filename += '.pdf'  # Most StudOn files are PDFs
+            filename = _non_reserved_name(filename)
 
             chunks = file_response.iter_content(chunk_size=8192)
             head = b''
@@ -9418,7 +9474,7 @@ def _detect_current_course(base_folder: str) -> Optional[Tuple[str, str, str]]:
     d = cwd
     while os.path.abspath(d) != base_abs:
         meta_path = os.path.join(d, "METADATA.md")
-        if os.path.isfile(meta_path):
+        if os.path.isfile(meta_path) and _is_course_root(d, base_folder):
             cm = CourseMetadata.from_yaml_markdown(meta_path)
             if cm and cm.source_url and _is_studon_url(cm.source_url):
                 return (cm.course_title, cm.source_url, d)

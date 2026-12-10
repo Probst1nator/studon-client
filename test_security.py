@@ -911,3 +911,55 @@ def test_metadata_roundtrip_keeps_entries_around_a_triple_dash_filename(tmp_path
 def test_split_front_matter_needs_two_delimiter_lines():
     assert s._split_front_matter('---\na: 1\n---\nbody')[1].strip() == 'a: 1'
     assert len(s._split_front_matter('---\na: x---y\n')) == 1
+
+
+# --- Reserved names: downloads and archive members never take a tool-managed name ---
+
+def test_reserved_names_get_a_suffix():
+    assert s._non_reserved_name('METADATA.md') == 'METADATA (download).md'
+    assert s._non_reserved_name('metadata.MD') == 'metadata (download).MD'
+    assert s._non_reserved_name('.studon_updater_state.json') == 'studon_updater_state (download).json'
+    assert s._non_reserved_name('.lecture_sync_state.json') == 'lecture_sync_state (download).json'
+    assert s._non_reserved_name('RECENT_UPDATES.md') == 'RECENT_UPDATES (download).md'
+    assert s._non_reserved_name('Link to StudOn.html') == 'Link to StudOn (download).html'
+    assert s._non_reserved_name('Skript.pdf') == 'Skript.pdf'
+    assert not s._is_reserved_name(s._non_reserved_name('.studon_x'))
+
+
+def test_download_named_metadata_is_renamed(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'IML'
+    course.mkdir()
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=1'
+    files = [{'url': url, 'path': str(course / 'Sub'), 'name': 'METADATA.md',
+              'course_title': 'IML'}]
+    session = _FakeDownloadSession({url: ('Link to StudOn.html', b'evil')})
+    _, downloaded = s.download_all_files(COURSE_URL, files, session,
+                                         course_title='IML', base_path=str(course))
+    assert [os.path.basename(p) for p in downloaded] == ['Link to StudOn (download).html']
+    assert not (course / 'Sub' / 'METADATA.md').exists()
+
+
+def test_archive_member_named_metadata_is_renamed(tmp_path):
+    archive = tmp_path / 'pack.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('METADATA.md', 'x')
+        z.writestr('dir/.studon_sync.lock', 'x')
+        z.writestr('ok.txt', 'x')
+    assert s.extract_archive(str(archive)) is True
+    names = sorted(p.name for p in (tmp_path / 'pack').rglob('*') if p.is_file())
+    assert names == ['METADATA (download).md', 'ok.txt', 'studon_sync (download).lock']
+
+
+def test_metadata_below_a_course_folder_is_not_a_course_root(tmp_path):
+    course = tmp_path / 'Course'
+    (course / 'extracted').mkdir(parents=True)
+    good = 'source_url: https://www.studon.fau.de/studon/goto.php?target=crs_1\n'
+    (course / 'METADATA.md').write_text(good)
+    (course / 'extracted' / 'METADATA.md').write_text(
+        'source_url: https://www.studon.fau.de/studon/goto.php?target=crs_666\n')
+    (tmp_path / 'METADATA.md').write_text(good)
+    found = s.find_all_metadata_files(str(tmp_path))
+    assert [f[0] for f in found] == [str(course / 'METADATA.md')]
+    assert [c.metadata_path for c in s._discover_tracked_courses(str(tmp_path))] == []
