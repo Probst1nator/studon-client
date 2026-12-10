@@ -44,8 +44,8 @@ _ACADEMIC = r'(?: [cs]\.t\.)?'  # "c.t." / "s.t." after a time
 
 def ref_id_of(url: str) -> Optional[str]:
     """The StudOn ref_id in a course link (`ref_id=N` or `target=crs_N`)."""
-    match = (re.search(r'[?&]ref_id=(\d+)', url or '')
-             or re.search(r'target=(?:crs|grp)_(\d+)', url or ''))
+    match = (re.search(r'[?&]ref_id=([0-9]+)', url or '')
+             or re.search(r'target=(?:crs|grp)_([0-9]+)', url or ''))
     return match.group(1) if match else None
 
 

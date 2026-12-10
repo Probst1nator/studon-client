@@ -2041,7 +2041,7 @@ def _interactive_permalink(kind: str, url: str) -> str:
     last, plus a per-render cmdNode; the permalink keeps only the item.
     """
     ilias_type = next((t for k, t, _ in _INTERACTIVE_KINDS if k == kind), None)
-    ref_ids = re.findall(r'[?&]ref_id=(\d+)', url)
+    ref_ids = re.findall(r'[?&]ref_id=([0-9]+)', url)
     if not ilias_type or not ref_ids:
         return url
     return f"https://www.{STUDON_DOMAIN}/studon/go/{ilias_type}/{ref_ids[-1]}"
@@ -2249,7 +2249,7 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
 
 def _ref_id_from_url(url: str) -> Optional[str]:
     """The StudOn ref_id in a link, which is unique per item within a course."""
-    match = re.search(r'[?&]ref_id=(\d+)', url or '')
+    match = re.search(r'[?&]ref_id=([0-9]+)', url or '')
     return match.group(1) if match else None
 
 
@@ -6150,7 +6150,7 @@ KEYRING_SERVICE = "studon-client-faumail"
 _LEGACY_KEYRING_SERVICE = "studon-scraper-faumail"
 FEEDBACK_STATE_FILE = os.path.join(_SCRIPT_DIR, ".studon_feedback_state.json")
 FEEDBACK_SUBJECT_PATTERN = re.compile(r"Es wurde eine neue Feedback-Datei", re.IGNORECASE)
-EXC_URL_PATTERN = re.compile(r"https://www\.studon\.fau\.de/studon/goto?\.php\?[^\s]+|https://www\.studon\.fau\.de/studon/go/exc/\d+/\d+")
+EXC_URL_PATTERN = re.compile(r"https://www\.studon\.fau\.de/studon/goto?\.php\?[^\s]+|https://www\.studon\.fau\.de/studon/go/exc/[0-9]+/[0-9]+")
 UEBUNGSEINHEIT_PATTERN = re.compile(r"Übungseinheit:\s*(.+)", re.IGNORECASE)
 UEBUNG_PATTERN = re.compile(r"^Übung:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 
@@ -6309,8 +6309,8 @@ def _extract_message_text(msg: "email_mod.message.Message") -> str:
 _EXC_URL_END = r"(?![\w&?#=%/\-]|\.[\w.])"   # nothing may continue the link
 _EXC_URL_RE = re.compile(
     r"https://www\.studon\.fau\.de/studon/"
-    r"(?:go/exc/(?P<go>\d+/\d+)/?"
-    r"|goto\.php\?target=exc_(?P<tgt>\d+(?:_\d+)*))" + _EXC_URL_END
+    r"(?:go/exc/(?P<go>[0-9]+/[0-9]+)/?"
+    r"|goto\.php\?target=exc_(?P<tgt>[0-9]+(?:_[0-9]+)*))" + _EXC_URL_END
 )
 
 
@@ -6546,7 +6546,7 @@ def _resolve_course_name(exc_url: str, session: requests.Session) -> Tuple[str, 
     course_url = None
     for link in soup.find_all("a", href=True):
         href = link.get("href", "")
-        if "target=crs_" in href or re.search(r"/go/crs/\d+", href):
+        if "target=crs_" in href or re.search(r"/go/crs/[0-9]+", href):
             text = link.get_text(strip=True)
             if text:
                 return clean_filename(text), urljoin(resp.url, href)
@@ -7894,7 +7894,7 @@ _MODULPLAN_STATUS_RE = re.compile(r'Ihr aktueller Status:\s*\|?\s*([^|]+?)(?:\s*
 _MODULPLAN_SEM_RE = re.compile(r'Semester der Leistung:\s*\|?\s*([^|]+?)(?:\s*\||\s*$)', re.IGNORECASE)
 _MODULPLAN_VERSUCH_RE = re.compile(r'Aktueller Versuch:\s*\|?\s*(\d+)', re.IGNORECASE)
 _MODULPLAN_ECTS_RE = re.compile(r'\|\s*(\d+|-)\s*/\s*(\d+(?:[,.]\d+)?)\s*$')
-_DETAIL_URL_RE = re.compile(r'unitId=(\d+).*?periodId=(\d+)')
+_DETAIL_URL_RE = re.compile(r'unitId=([0-9]+).*?periodId=([0-9]+)')
 
 
 def _parse_modulplan_module(item: Tag) -> Optional[Dict]:

@@ -1688,3 +1688,20 @@ def test_part_files_do_not_count_as_present_and_old_ones_are_swept(tmp_path, mon
     assert n == 1 and (course / 'x.pdf').read_bytes() == b'real'
     assert not old.exists() and fresh.exists()
     assert s._non_reserved_name('.a.part-0123456789abcdef') != '.a.part-0123456789abcdef'
+
+
+# --- Round 3, item 5: ids parsed from remote links are ASCII digits only ---
+
+def test_ref_and_exercise_ids_reject_unicode_digits():
+    arabic = '١٢'  # Arabic-Indic digits, which \d matches
+    assert s._ref_id_from_url('https://x/?ref_id=12') == '12'
+    assert s._ref_id_from_url(f'https://x/?ref_id={arabic}') is None
+    assert s._interactive_permalink('test', f'https://x/?ref_id={arabic}').endswith(arabic)  # unchanged url
+    base = 'https://www.studon.fau.de/studon/'
+    assert s._extract_studon_exc_url(f'see {base}go/exc/12/3 now') == base + 'go/exc/12/3'
+    assert s._extract_studon_exc_url(f'see {base}go/exc/{arabic}/3 now') is None
+    assert s._extract_studon_exc_url(f'see {base}goto.php?target=exc_{arabic} now') is None
+    import studon_courses as sco
+    import studon_daemon as sd
+    assert sco.ref_id_of(f'https://x/?ref_id={arabic}') is None
+    assert sd._REF_ID_IN_URL.search(f'?ref_id={arabic}') is None

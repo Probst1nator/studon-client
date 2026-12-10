@@ -73,7 +73,7 @@ class ResolveError(Exception):
         self.candidates = candidates or []
 
 
-_REF_ID_IN_URL = re.compile(r"[?&]ref_id=(\d+)")
+_REF_ID_IN_URL = re.compile(r"[?&]ref_id=([0-9]+)")
 
 
 def resolve_course(query: str, courses: List[Dict[str, Any]]) -> Dict[str, Any]:

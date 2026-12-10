@@ -98,7 +98,7 @@ def parse_summary(html: str, page_url: str) -> Dict:
     bar = soup.find(class_='breadcrumbs')
     if bar:
         for a in bar.find_all('a', href=True):
-            m = re.search(r'/go/\w+/(\d+)', a['href']) or re.search(r'[?&]ref_id=(\d+)', a['href'])
+            m = re.search(r'/go/[A-Za-z0-9_]+/([0-9]+)', a['href']) or re.search(r'[?&]ref_id=([0-9]+)', a['href'])
             if m:
                 crumbs.append(m.group(1))
     return {'title': title, 'questions': questions, 'breadcrumb_ref_ids': crumbs}

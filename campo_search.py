@@ -194,7 +194,7 @@ def search_courses(query: str, term: Optional[str] = None,
                 break
         uid = pid = None
         if detail:
-            m = re.search(r"unitId=(\d+).*?periodId=(\d+)", detail)
+            m = re.search(r"unitId=([0-9]+).*?periodId=([0-9]+)", detail)
             if m:
                 uid, pid = m.group(1), m.group(2)
         hits.append({
