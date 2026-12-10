@@ -1621,6 +1621,31 @@ def test_zip_directory_size_bounds_entries_when_the_declared_count_lies(tmp_path
     assert opened == [] and not (tmp_path / 'big').exists()
 
 
+def test_zip_with_many_long_named_entries_under_the_limit_still_extracts(tmp_path, monkeypatch):
+    # 60 entries of ~150 directory bytes each: the old size/46 estimate called this
+    # over a limit of 100, the exact walk counts 60.
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 100)
+    zp = tmp_path / 'code.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        for i in range(60):
+            z.writestr(f'src/{"deeply_nested_package_name/" * 3}module_{i:03d}.py', '')
+    s._check_zip_directory(str(zp), 'code.zip')
+    assert s.extract_archive(str(zp)) is True
+    assert len(list((tmp_path / 'code').rglob('*.py'))) == 60
+
+
+def test_zip_directory_walk_works_with_prepended_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 5)
+    inner = tmp_path / 'inner.zip'
+    with zipfile.ZipFile(inner, 'w') as z:
+        for i in range(10):
+            z.writestr(f'f{i}', '')
+    sfx = tmp_path / 'sfx.zip'
+    sfx.write_bytes(b'#!/bin/sh\n' * 100 + inner.read_bytes())
+    with pytest.raises(s.ArchiveLimitError):
+        s._check_zip_directory(str(sfx), 'sfx.zip')
+
+
 def test_zip_with_a_cut_short_end_record_is_refused_not_crashed(tmp_path):
     zp = tmp_path / 'cut.zip'
     zp.write_bytes(b'PK\x05\x06' + b'\x00' * 6 + b'\xff\xff' + b'\x00' * 8)
