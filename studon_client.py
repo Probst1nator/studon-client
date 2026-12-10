@@ -5641,12 +5641,13 @@ UEBUNG_PATTERN = re.compile(r"^Übung:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 def _is_genuine_feedback_email(subject: str, from_header: str) -> bool:
     """True if a message looks like a real StudOn feedback notification.
 
-    Requires both the subject pattern and a sender address within fau.de.
-    IMAP messages are unauthenticated input: without the sender check,
-    anyone who emails the user could trigger an authenticated StudOn fetch
-    just by sending a message with the expected subject line. FAU's own
-    mail server rejects spoofed @fau.de senders, so an in-domain sender is
-    a meaningful authenticity signal here.
+    Requires both the subject pattern and a sender address within
+    studon.fau.de. IMAP messages are unauthenticated input: without the
+    sender check, anyone who emails the user could trigger an authenticated
+    StudOn fetch just by sending a message with the expected subject line.
+    No exact StudOn sender address is recorded in the code, tests or docs, so
+    the gate is the StudOn mail domain, not all of fau.de (any FAU member
+    can send from fau.de).
     """
     if not FEEDBACK_SUBJECT_PATTERN.search(subject or ''):
         return False
@@ -5655,7 +5656,7 @@ def _is_genuine_feedback_email(subject: str, from_header: str) -> bool:
     if '@' not in addr:
         return False
     host = addr.rsplit('@', 1)[1]
-    return host == 'fau.de' or host.endswith('.fau.de')
+    return host == STUDON_DOMAIN or host.endswith('.' + STUDON_DOMAIN)
 
 
 def _load_feedback_state() -> dict:
@@ -5788,10 +5789,26 @@ def _extract_message_text(msg: "email_mod.message.Message") -> str:
         return payload.decode("utf-8", errors="replace")
 
 
+_EXC_URL_RE = re.compile(
+    r"https://www\.studon\.fau\.de/studon/"
+    r"(?:go/exc/\d+/\d+(?![\w/])"
+    r"|goto\.php\?target=exc_\d+(?:[&_=][A-Za-z0-9_=&%.\-]*)?)"
+)
+
+
 def _extract_studon_exc_url(text: str) -> Optional[str]:
-    """Find the first studon.fau.de exc/goto link in the email body."""
-    m = re.search(r"https://www\.studon\.fau\.de/studon/(?:go/exc/\d+/\d+|goto[^\s<>\"']+)", text)
-    return m.group(0) if m else None
+    """First StudOn exercise link in the email body.
+
+    Accepts only /studon/go/exc/<digits>/<digits> and goto.php?target=exc_<digits>...,
+    never a '..', and the URL must pass the StudOn host gate.
+    """
+    for m in _EXC_URL_RE.finditer(text or ""):
+        url = m.group(0)
+        if '..' in url:
+            continue
+        if _url_host_matches(url, STUDON_DOMAIN):
+            return url
+    return None
 
 
 def fetch_feedback_emails(days_back: int = 30, verbose: bool = False) -> List[dict]:
@@ -5867,7 +5884,7 @@ def fetch_feedback_emails(days_back: int = 30, verbose: bool = False) -> List[di
                     from_hdr = _decode_header(header_msg.get("From", ""))
                     if not _is_genuine_feedback_email(subject, from_hdr):
                         logger.warning(f"Feedback email '{subject[:60]}' rejected: "
-                                       f"sender {from_hdr!r} is not within fau.de — possible spoof.")
+                                       f"sender {from_hdr!r} is not within studon.fau.de — possible spoof.")
                         continue
                     total_subject_matches += 1
                     early_message_id = (header_msg.get("Message-ID") or "").strip()

@@ -247,7 +247,8 @@ def test_extract_archive_extracts_safe_7z(tmp_path):
 def test_feedback_email_genuine_requires_fau_sender():
     """A real-looking subject is not enough — the sender must be within fau.de."""
     subj = 'Es wurde eine neue Feedback-Datei hochgeladen'
-    assert s._is_genuine_feedback_email(subj, 'StudOn <studon@fau.de>')
+    assert s._is_genuine_feedback_email(subj, 'StudOn <studon@studon.fau.de>')
+    assert not s._is_genuine_feedback_email(subj, 'Some Student <someone@fau.de>')
     assert s._is_genuine_feedback_email(subj, 'noreply@www.studon.fau.de')
     assert not s._is_genuine_feedback_email(subj, 'attacker@evil.com')
     assert not s._is_genuine_feedback_email(subj, 'attacker@fau.de.evil.com')
@@ -256,7 +257,7 @@ def test_feedback_email_genuine_requires_fau_sender():
 
 def test_feedback_email_genuine_requires_subject():
     """A fau.de sender with the wrong subject is not a feedback notification."""
-    assert not s._is_genuine_feedback_email('Hallo', 'studon@fau.de')
+    assert not s._is_genuine_feedback_email('Hallo', 'studon@studon.fau.de')
 
 
 # === 2026-05 follow-up review (F-01) =========================================
@@ -986,3 +987,19 @@ def test_url_gates_reject_confusable_and_plain_http_urls():
               'https://u@www.campo.fau.de/x', 'https://www.campo.fau.de/a b']:
         assert not campo_search._is_campo_url(u), u
     assert campo_search._is_campo_url('https://www.campo.fau.de/qisserver/x')
+
+
+# --- Feedback mails: only exercise links are followed ---------------------------
+
+def test_extract_exc_url_accepts_only_exercise_forms():
+    ex = s._extract_studon_exc_url
+    base = 'https://www.studon.fau.de/studon/'
+    assert ex(f'see {base}go/exc/123/456 now') == base + 'go/exc/123/456'
+    assert ex(f'<{base}goto.php?target=exc_123_456&client_id=StudOn>') == \
+        base + 'goto.php?target=exc_123_456&client_id=StudOn'
+    assert ex(f'{base}goto.php?target=crs_123') is None
+    assert ex(f'{base}go/crs/123/456') is None
+    assert ex(f'{base}go/exc/12/../../usr/agreement') is None
+    assert ex(f'{base}goto.php?target=exc_1&x=../a') is None
+    assert ex('https://www.studon.fau.de.evil.com/studon/go/exc/1/2') is None
+    assert ex('http://www.studon.fau.de/studon/go/exc/1/2') is None
