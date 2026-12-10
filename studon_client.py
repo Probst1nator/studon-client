@@ -1131,7 +1131,27 @@ def _warn_bot_check(url: str) -> None:
             "Open StudOn in Firefox and log in; the sync retries.", url[:80])
 
 
-def extract_course_title(page_url: str, session: requests.Session, debug: bool = False) -> Optional[str]:
+_debug_tmpdir: Optional[str] = None
+
+
+def _debug_output_dir(dry_run: bool) -> str:
+    """Folder for --debug HTML dumps: the download folder, or a temp dir in a dry run.
+
+    A dry run or preview leaves the download folder unchanged. The temp dir is
+    created once per process and its path is printed.
+    """
+    global _debug_tmpdir
+    if not dry_run:
+        os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+        return DOWNLOAD_FOLDER
+    if _debug_tmpdir is None or not os.path.isdir(_debug_tmpdir):
+        _debug_tmpdir = tempfile.mkdtemp(prefix='studon-debug-')
+        print(f"   [DEBUG] Dry run: debug HTML goes to {_debug_tmpdir}")
+    return _debug_tmpdir
+
+
+def extract_course_title(page_url: str, session: requests.Session, debug: bool = False,
+                         dry_run: bool = False) -> Optional[str]:
     """
     Extracts the course title from a StudOn page.
     Tries multiple common StudOn HTML patterns to find the title.
@@ -1149,8 +1169,7 @@ def extract_course_title(page_url: str, session: requests.Session, debug: bool =
 
         # Save HTML for debugging if requested
         if debug:
-            debug_file = os.path.join(DOWNLOAD_FOLDER, "debug_page.html")
-            os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+            debug_file = os.path.join(_debug_output_dir(dry_run), "debug_page.html")
             with open(debug_file, 'w', encoding='utf-8') as f:
                 f.write(response.text)
             logger.debug(f"Saved debug HTML to: {debug_file}")
@@ -1848,8 +1867,8 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
         raise BotCheckError(page_url)
 
     if debug:
-        debug_file = os.path.join(DOWNLOAD_FOLDER, f"debug_discovery_{abs(hash(page_url)) % 10000}.html")
-        os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+        debug_file = os.path.join(_debug_output_dir(not create_folders),
+                                  f"debug_discovery_{abs(hash(page_url)) % 10000}.html")
         with open(debug_file, 'w', encoding='utf-8') as f:
             f.write(response.text)
         all_links = soup.find_all('a', href=True)
@@ -6830,7 +6849,7 @@ def _print_discovery_preview(url: str, session: requests.Session, base_path: str
     Shows what would be fetched and to which local path.
     """
     print("\n--- Discovery Preview (no files will be downloaded) ---")
-    course_title = extract_course_title(url, session, debug=debug)
+    course_title = extract_course_title(url, session, debug=debug, dry_run=True)
 
     root_folder = base_path
     if course_title:

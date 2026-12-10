@@ -1417,3 +1417,21 @@ def test_login_url_gate_allows_only_studon_and_the_campo_login_entry():
                     'file:///etc/passwd']:
         assert not ns['_is_login_url'](u), u
     assert 'if url and _is_login_url(url):' in src
+
+
+def test_dry_run_debug_html_goes_to_a_temp_dir(tmp_path, monkeypatch):
+    import shutil
+    dl = tmp_path / 'downloads'
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(dl))
+    monkeypatch.setattr(s, '_debug_tmpdir', None)
+    start = 'https://www.studon.fau.de/course'
+    s._print_discovery_preview(start, _FakeSession({start: _folder_page()}), str(dl), debug=True)
+    try:
+        assert not dl.exists()
+        dumps = sorted(os.listdir(s._debug_tmpdir))
+        assert 'debug_page.html' in dumps and any(d.startswith('debug_discovery_') for d in dumps)
+    finally:
+        shutil.rmtree(s._debug_tmpdir, ignore_errors=True)
+    # a real run keeps writing the dump into the download folder
+    s.discover_items_recursive(start, str(dl / 'C'), _FakeSession({start: _folder_page()}), [], debug=True)
+    assert any(f.startswith('debug_discovery_') for f in os.listdir(dl))
