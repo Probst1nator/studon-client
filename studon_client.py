@@ -856,8 +856,11 @@ def _studon_login_url(url: Optional[str]) -> str:
 
 
 def _safe_login_url(url: Optional[str]) -> str:
-    """Like _studon_login_url, but a campo (https, campo.fau.de) URL passes as well."""
-    if url and _url_host_matches(url, CAMPO_DOMAIN):
+    """Like _studon_login_url, but the campo login entry URL passes as well.
+
+    Only that one campo URL: any other campo URL falls back to the StudOn login URL.
+    """
+    if url in (campo_auth.CAMPO_LOGIN_URL, CAMPO_STUDY_PLANNER_URL):
         return url
     return _studon_login_url(url)
 
@@ -3338,10 +3341,10 @@ Usage:  /usr/bin/python3 _studon_tray.py <status_json_path>
 """
 import json
 import os
-import ssl
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -3367,6 +3370,32 @@ ICON_ACTIVE = ("studon-client" if os.path.exists(os.path.join(ICON_DIR, "studon-
 ICON_ATTENTION = ("studon-client-attention"
                   if os.path.exists(os.path.join(ICON_DIR, "studon-client-attention.png"))
                   else "dialog-password")
+
+
+CAMPO_LOGIN_URL = ("https://www.campo.fau.de/qisserver/pages/startFlow.xhtml"
+                   "?_flowId=studyPlanner-flow")
+
+
+def _is_login_url(url):
+    """True for an https StudOn URL or the campo login entry URL, nothing else.
+
+    tray_status.json is a file other processes write, so the tray checks the
+    URL itself before it hands it to xdg-open.
+    """
+    if not isinstance(url, str):
+        return False
+    if url == CAMPO_LOGIN_URL:
+        return True
+    if any(c == "\\" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or "@" in parsed.netloc:
+        return False
+    return host == "studon.fau.de" or host.endswith(".studon.fau.de")
 
 
 def _read_status():
@@ -3557,7 +3586,7 @@ class StudonTray:
 
     def on_login(self, _w):
         url = _read_status().get("login_url")
-        if url:
+        if url and _is_login_url(url):
             _spawn(["xdg-open", url])
 
     def on_downloads(self, _w):

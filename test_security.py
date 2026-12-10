@@ -1124,7 +1124,8 @@ def test_open_url_in_browser_refuses_foreign_urls(monkeypatch):
     monkeypatch.setattr(s.webbrowser, 'open', lambda u: opened.append(u))
     s._open_url_in_browser('https://evil.example/phish')
     s._open_url_in_browser('https://www.campo.fau.de/qisserver/x')
-    assert opened == [s.STUDON_LOGIN_URL, 'https://www.campo.fau.de/qisserver/x']
+    s._open_url_in_browser(s.campo_auth.CAMPO_LOGIN_URL)
+    assert opened == [s.STUDON_LOGIN_URL, s.STUDON_LOGIN_URL, s.campo_auth.CAMPO_LOGIN_URL]
 
 
 def test_first_course_url_skips_non_studon_sources(tmp_path, monkeypatch):
@@ -1392,3 +1393,27 @@ def test_archive_member_count_is_checked_before_the_member_list_is_built(tmp_pat
     assert s.extract_archive(str(tmp_path / 'z64.zip')) is False
     assert not (tmp_path / 'z64').exists()
     assert s._zip_declared_entries(str(tmp_path / 'many.tar')) is None
+
+
+def test_login_url_gate_allows_only_studon_and_the_campo_login_entry():
+    import campo_auth
+    ok = ['https://www.studon.fau.de/studon/goto.php?target=crs_1', campo_auth.CAMPO_LOGIN_URL]
+    bad = ['https://www.campo.fau.de/qisserver/pages/other.xhtml', 'https://evil.example/x',
+           'http://www.studon.fau.de/x', 'https://u@www.studon.fau.de/x', '']
+    for u in ok:
+        assert s._safe_login_url(u) == u
+    for u in bad:
+        assert s._safe_login_url(u) == s.STUDON_LOGIN_URL, u
+    # the tray template gates the URL itself, with the stdlib only
+    src = s._STUDON_TRAY_PY
+    assert 'import ssl' not in src
+    start = src.index('CAMPO_LOGIN_URL = ')
+    ns = {}
+    exec('from urllib.parse import urlparse\n' + src[start:src.index('def _read_status')], ns)
+    assert ns['CAMPO_LOGIN_URL'] == campo_auth.CAMPO_LOGIN_URL
+    for u in ok:
+        assert ns['_is_login_url'](u), u
+    for u in bad + [None, 'https://www.studon.fau.de.evil.com/x', 'https://evil.com\\@www.studon.fau.de/x',
+                    'file:///etc/passwd']:
+        assert not ns['_is_login_url'](u), u
+    assert 'if url and _is_login_url(url):' in src
