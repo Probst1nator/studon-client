@@ -2832,6 +2832,11 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
             print(f"❌ Course title {course_title!r} is not usable as a folder name. Nothing fetched.")
             return 0, 0, []
         os.makedirs(course_folder, exist_ok=True)
+        # Record the course in the new folder right away, so a first crawl that
+        # breaks off still leaves a folder the next run recognises as its own.
+        first_meta = os.path.join(course_folder, "METADATA.md")
+        if not os.path.lexists(first_meta):
+            update_course_metadata(first_meta, course_title, start_url, [])
         final_download_path = course_folder
     else:
         final_download_path = root_folder

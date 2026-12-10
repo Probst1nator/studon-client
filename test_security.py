@@ -1831,6 +1831,24 @@ def test_process_single_url_creates_suffixed_folder_for_reserved_title(tmp_path,
     assert not (dl / 'Feedback' / 'METADATA.md').exists()
 
 
+def test_first_crawl_that_breaks_off_reuses_its_folder_next_run(tmp_path, monkeypatch):
+    dl = tmp_path / 'dl'
+    dl.mkdir()
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(dl))
+    monkeypatch.setattr(s, 'extract_course_title', lambda *a, **k: 'Physik')
+
+    def broken(*a, **k):
+        raise KeyboardInterrupt
+
+    url = 'https://www.studon.fau.de/studon/goto.php?target=crs_77'
+    monkeypatch.setattr(s, 'discover_items_recursive', broken)
+    with pytest.raises(KeyboardInterrupt):
+        s.process_single_url(url, object())
+    monkeypatch.setattr(s, 'discover_items_recursive', lambda *a, **k: None)
+    s.process_single_url(url, object())
+    assert sorted(os.listdir(dl)) == ['Physik']
+
+
 # --- Round 4, item 3: queued feedback links pass the exercise-URL gate ---
 
 GOOD_EXC = 'https://www.studon.fau.de/studon/goto.php?target=exc_123_4'
