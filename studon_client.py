@@ -1366,6 +1366,25 @@ def _check_confined(root: str, path: str, final_may_be_link: bool = False) -> st
     return path
 
 
+def _course_folder_path(root: str, title: str) -> Optional[str]:
+    """Path of the course folder for *title* as a direct child of *root*, or None.
+
+    The title goes through clean_filename first. The result must be a single
+    path component below *root* and must not pass through a symlink.
+    """
+    name = clean_filename(title or '')
+    if not name or name.startswith('..'):
+        return None
+    path = os.path.join(root, name)
+    try:
+        if len(_confined_parts(root, path)) != 1:
+            return None
+        _check_confined(root, path)
+    except UnsafePathError:
+        return None
+    return path
+
+
 def _is_confined(root: str, path: str, final_may_be_link: bool = False) -> bool:
     """True when _check_confined accepts *path*."""
     try:
@@ -2574,6 +2593,17 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
 
 # --- MAIN EXECUTION ---
 
+# Whole titles (lower case, trailing punctuation removed) that StudOn or this tool uses
+# when a course page is not readable. A real title that merely contains one of these
+# words ("Dokumentation und Recherche") is not a denial.
+_ACCESS_DENIED_TITLES = frozenset((
+    'kein zugriffsrecht', 'zugriff verweigert', 'no access', 'access denied',
+    'permission denied', 'nicht berechtigt', 'anmeldung erforderlich',
+    'login required', 'unknown course',
+))
+_ACCESS_DENIED_PREFIXES = ('kein zugriffsrecht ', 'zugriff verweigert ')
+
+
 def is_access_denied_title(course_title: Optional[str]) -> bool:
     """
     Checks if the course title indicates access is denied (expired login, no permissions, etc.).
@@ -2587,27 +2617,13 @@ def is_access_denied_title(course_title: Optional[str]) -> bool:
     if not course_title:
         return False
 
-    # Patterns that indicate access issues (case-insensitive)
-    access_denied_patterns = [
-        'kein zugriffsrecht',  # German: No access right
-        'zugriff verweigert',  # German: Access denied
-        'no access',
-        'access denied',
-        'permission denied',
-        'nicht berechtigt',  # German: Not authorized
-        'anmeldung erforderlich',  # German: Login required
-        'login required',
-        'dokument',  # Sometimes shows as "Dokument X" when not logged in
-        'unknown course',  # Our own placeholder
-    ]
-
-    title_lower = course_title.lower().strip()
-
-    for pattern in access_denied_patterns:
-        if pattern in title_lower:
-            return True
-
-    return False
+    title_lower = re.sub(r'[\s.!:]+$', '', course_title.lower().strip())
+    if title_lower in _ACCESS_DENIED_TITLES:
+        return True
+    if title_lower.startswith(_ACCESS_DENIED_PREFIXES):
+        return True
+    # "Dokument", "Dokument 12": the placeholder shown when not logged in.
+    return bool(re.fullmatch(r'dokument(\s+\d+)?', title_lower))
 
 def show_access_denied_warning(detected_title: str, start_url: str) -> None:
     """Display a helpful warning when access is denied."""
@@ -2666,7 +2682,7 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
 
         # Use the real title if we found one
         if real_title:
-            course_title = real_title
+            course_title = clean_filename(real_title) or None
         else:
             # Last resort: keep the placeholder but warn
             print(f"⚠️ No existing course title found, using placeholder: {detected_placeholder}")
@@ -2680,7 +2696,10 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
     os.makedirs(root_folder, exist_ok=True)
 
     if course_title and create_course_subfolder:
-        course_folder = os.path.join(root_folder, course_title)
+        course_folder = _course_folder_path(root_folder, course_title)
+        if course_folder is None:
+            print(f"❌ Course title {course_title!r} is not usable as a folder name. Nothing fetched.")
+            return 0, 0, []
         os.makedirs(course_folder, exist_ok=True)
         final_download_path = course_folder
     else:

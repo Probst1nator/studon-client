@@ -1758,3 +1758,44 @@ def test_archive_named_like_a_tool_file_extracts_to_a_renamed_folder(tmp_path):
         z.writestr('y.txt', 'y')
     assert s.extract_archive(str(course / '...zip')) is False
     assert not (tmp_path / 'y.txt').exists() and not (course / 'y.txt').exists()
+
+
+# --- Round 4, item 1: course titles become folders only through clean_filename + confinement ---
+
+def test_is_access_denied_title_matches_denial_titles_not_real_courses():
+    assert s.is_access_denied_title('Kein Zugriffsrecht')
+    assert s.is_access_denied_title('Access denied.')
+    assert s.is_access_denied_title('Dokument')
+    assert s.is_access_denied_title('Dokument 12')
+    assert s.is_access_denied_title('Unknown Course')
+    assert not s.is_access_denied_title('Dokumentation und Recherche')
+    assert not s.is_access_denied_title('No access control in networks')
+    assert not s.is_access_denied_title('')
+
+
+def test_process_single_url_cleans_title_from_root_metadata(tmp_path, monkeypatch):
+    dl = tmp_path / 'dl'
+    dl.mkdir()
+    (dl / 'METADATA.md').write_text(
+        "---\ncourse_title: ../outside/.config/autostart\n"
+        "source_url: https://www.studon.fau.de/studon/goto.php?target=crs_1\n"
+        "last_fetched: '2026-01-01T00:00:00'\nfile_history: []\n---\n")
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(dl))
+    monkeypatch.setattr(s, 'extract_course_title', lambda *a, **k: 'Access denied')
+    monkeypatch.setattr(s, 'discover_items_recursive', lambda *a, **k: None)
+    s.process_single_url('https://www.studon.fau.de/studon/goto.php?target=crs_9',
+                         object(), str(dl))
+    assert not (tmp_path / 'outside').exists()
+    assert os.listdir(str(tmp_path)) == ['dl']
+    assert not (dl / '..outside.configautostart').exists()
+
+
+def test_course_folder_path_is_direct_child_only(tmp_path):
+    root = str(tmp_path)
+    assert s._course_folder_path(root, 'Werkstoffe') == os.path.join(root, 'Werkstoffe')
+    assert s._course_folder_path(root, '..') is None
+    assert s._course_folder_path(root, '') is None
+    assert s._course_folder_path(root, '../x/y') is None
+    assert os.path.dirname(s._course_folder_path(root, 'a/b')) == root
+    os.symlink(str(tmp_path / 'elsewhere'), str(tmp_path / 'Link'))
+    assert s._course_folder_path(root, 'Link') is None
