@@ -1266,13 +1266,19 @@ def _check_archive_limits(member_count: int, total_bytes: int, name: str) -> Non
             f"{name}: {total_bytes} bytes unpacked (limit {MAX_ARCHIVE_UNCOMPRESSED_BYTES})")
 
 
-def _write_stream_limited(path: str, chunks, head: bytes = b'') -> bool:
+def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool = False) -> bool:
     """Write *head* and *chunks* to *path*; stop and delete the file past MAX_DOWNLOAD_BYTES.
 
+    The file is created exclusively and never through a symlink: an existing
+    path (also a dangling link) raises FileExistsError. With *overwrite* the
+    path is unlinked first, so a link is replaced, never followed.
     Returns True when the file is complete, False when the limit was hit.
     """
+    if overwrite and os.path.lexists(path):
+        os.unlink(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     written = 0
-    with open(path, 'wb') as f:
+    with os.fdopen(os.open(path, flags, 0o666), 'wb') as f:
         if head:
             f.write(head)
             written += len(head)
@@ -1932,7 +1938,7 @@ def _disambiguate_filepath(filepath: str, item_title: str, file_url: str,
     for candidate in candidates:
         candidate = _non_reserved_name(candidate)
         alt = os.path.join(folder, candidate)
-        if os.path.abspath(alt) not in claimed and not os.path.exists(alt):
+        if os.path.abspath(alt) not in claimed and not os.path.lexists(alt):
             return alt
     return filepath
 
@@ -2054,7 +2060,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 # filename collision left behind in METADATA.md.
                 if claimed_paths.get(os.path.abspath(candidate), file_url) != file_url:
                     continue
-                if os.path.exists(candidate):
+                if os.path.lexists(candidate):
                     file_exists = True
                     existing_path = candidate
                     break
@@ -2064,7 +2070,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 # Never overwrite — save remote version as .new so local edits are preserved.
                 if last_fetched and file_url in tracked_urls and existing_path:
                     new_path = existing_path + '.new'
-                    if not os.path.exists(new_path) and _check_remote_modified(session, file_url, last_fetched, existing_path):
+                    if not os.path.lexists(new_path) and _check_remote_modified(session, file_url, last_fetched, existing_path):
                         if not first_file_printed:
                             print()
                             first_file_printed = True
@@ -2128,13 +2134,17 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
             # A file that is on disk but that file_history does not record for this
             # item is not ours (a hand-placed file, or one of another course item
             # or another run): never overwrite it.
-            foreign_on_disk = (not owner and os.path.exists(filepath)
+            foreign_on_disk = (not owner and os.path.lexists(filepath)
                                and not (recorded and os.path.abspath(recorded) == os.path.abspath(filepath)))
             if (owner and owner != file_url) or foreign_on_disk:
                 collided = filename
                 filepath = _disambiguate_filepath(filepath, expected_name, file_url, claimed_paths)
-                if os.path.exists(filepath):  # no free name left: .new, as for remote updates
+                if os.path.lexists(filepath):  # no free name left: .new, as for remote updates
                     filepath += '.new'
+                    if os.path.lexists(filepath):  # never overwrite an earlier .new either
+                        print("  ✗ (no free file name)")
+                        logger.warning(f"No free file name for {expected_name!r} in {save_path}; skipped.")
+                        continue
                 filename = os.path.basename(filepath)
                 logger.warning(
                     f"Two StudOn items in {save_path} are both served as {collided!r}; "
@@ -2142,7 +2152,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 )
             claimed_paths.setdefault(os.path.abspath(filepath), file_url)
 
-            if not _write_stream_limited(filepath, chunks, head):
+            if not _write_stream_limited(filepath, chunks, head, overwrite=(owner == file_url)):
                 print("  ✗ (over the size limit, deleted)")
                 logger.warning(f"Download {expected_name} exceeded {MAX_DOWNLOAD_BYTES} bytes; deleted.")
                 continue

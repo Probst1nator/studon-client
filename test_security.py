@@ -10,6 +10,8 @@ import subprocess
 import tarfile
 import zipfile
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import studon_client as s  # noqa: E402
 
@@ -1045,6 +1047,7 @@ def test_download_at_the_limit_is_kept(tmp_path, monkeypatch):
     p = tmp_path / 'f'
     assert s._write_stream_limited(str(p), iter([b'a' * 60]), b'b' * 40) is True
     assert p.stat().st_size == 100
+    p.unlink()
     assert s._write_stream_limited(str(p), iter([b'a' * 61]), b'b' * 40) is False
     assert not p.exists()
 
@@ -1277,3 +1280,27 @@ def test_extract_exc_url_takes_no_query_tail_and_rebuilds_the_url():
     assert ex(f'{base}go/exc/1/2/') == base + 'go/exc/1/2'
     assert ex(f'{base}goto.php?target=exc_12.') == base + 'goto.php?target=exc_12'
     assert ex(f'a {base}goto.php?target=exc_12_3 b') == base + 'goto.php?target=exc_12_3'
+
+
+def test_download_never_writes_through_a_dangling_symlink(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'IML'
+    sub = course / 'Sub'
+    sub.mkdir(parents=True)
+    victim = tmp_path / 'victim.txt'
+    (sub / 'notes.pdf').symlink_to(victim)  # dangling
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=9'
+    files = [{'url': url, 'path': str(sub), 'name': 'Lecture', 'course_title': 'IML'}]
+    session = _FakeDownloadSession({url: ('notes.pdf', b'remote')})
+    s.download_all_files(COURSE_URL, files, session, course_title='IML', base_path=str(course))
+    assert not victim.exists()
+    assert (sub / 'notes.pdf').is_symlink()
+    # the low-level writer refuses a link too, and replaces it only on request
+    link = tmp_path / 'link'
+    link.symlink_to(victim)
+    with pytest.raises(FileExistsError):
+        s._write_stream_limited(str(link), iter([b'x']))
+    assert not victim.exists()
+    assert s._write_stream_limited(str(link), iter([b'x']), overwrite=True) is True
+    assert not link.is_symlink() and link.read_bytes() == b'x' and not victim.exists()
