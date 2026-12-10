@@ -881,3 +881,33 @@ def test_imap_connections_pass_a_verifying_ssl_context(monkeypatch):
     for kw in calls:
         ctx = kw['ssl_context']
         assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+
+
+# --- METADATA.md front matter splits only on a line that is exactly '---' ----
+
+def test_metadata_roundtrip_keeps_entries_around_a_triple_dash_filename(tmp_path):
+    from datetime import datetime
+    folder = tmp_path / 'Course'
+    folder.mkdir()
+    names = ['a.pdf', 'Loesung---Blatt3.pdf', 'z.pdf']
+    recs = []
+    for n in names:
+        (folder / n).write_bytes(b'x')
+        recs.append(s.FileRecord(filepath=folder / n, timestamp=datetime(2026, 1, 1),
+                                 course_name='Course', size_bytes=1,
+                                 download_url='https://studon.fau.de/f/' + n))
+    cm = s.CourseMetadata(course_title='T---x', source_url='https://studon.fau.de/c',
+                          last_fetched=datetime(2026, 1, 1), file_history=recs)
+    path = folder / 'METADATA.md'
+    path.write_text(cm.to_yaml_markdown(folder), encoding='utf-8')
+    back = s.CourseMetadata.from_yaml_markdown(str(path))
+    assert back.course_title == 'T---x'
+    assert [r.filepath.name for r in back.file_history] == names
+    # the daemon's reader sees the same header
+    import studon_daemon
+    assert studon_daemon._front_matter(str(path))['course_title'] == 'T---x'
+
+
+def test_split_front_matter_needs_two_delimiter_lines():
+    assert s._split_front_matter('---\na: 1\n---\nbody')[1].strip() == 'a: 1'
+    assert len(s._split_front_matter('---\na: x---y\n')) == 1

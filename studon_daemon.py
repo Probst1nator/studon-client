@@ -499,9 +499,10 @@ def _front_matter(path: str) -> Dict[str, Any]:
         import yaml
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-        if not text.startswith("---"):
+        marks = list(re.finditer(r"^---[ \t]*$", text, re.MULTILINE))[:2]
+        if len(marks) < 2 or marks[0].start() != 0:
             return {}
-        block = text.split("---", 2)[1]
+        block = text[marks[0].end():marks[1].start()]
         data = yaml.safe_load(block)
         return data if isinstance(data, dict) else {}
     except Exception:

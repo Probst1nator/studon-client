@@ -257,6 +257,25 @@ class FileRecord:
             download_url=data.get('download_url')  # Optional, for backward compatibility with old metadata
         )
 
+# A front-matter delimiter is a line that is exactly '---'. A '---' inside a value
+# (a file name such as 'Loesung---Blatt3.pdf') never ends the header.
+_FRONT_MATTER_DELIM = re.compile(r'^---[ \t]*$', re.MULTILINE)
+
+
+def _split_front_matter(content: str) -> List[str]:
+    """Split METADATA.md text into [before, yaml, body] on the first two '---' lines.
+
+    Fewer than two delimiter lines: a one-element list, so callers treat it as
+    "no front matter".
+    """
+    marks = list(_FRONT_MATTER_DELIM.finditer(content, 0))[:2]
+    if len(marks) < 2:
+        return [content]
+    return [content[:marks[0].start()],
+            content[marks[0].end():marks[1].start()],
+            content[marks[1].end():]]
+
+
 @dataclass
 class CourseMetadata:
     """Course info with file history."""
@@ -356,9 +375,9 @@ class CourseMetadata:
                 content = f.read()
 
             # Try to parse YAML frontmatter
-            if content.startswith('---'):
-                # Split by frontmatter delimiters
-                parts = content.split('---', 2)
+            if _FRONT_MATTER_DELIM.match(content):
+                # Split on the first two lines that are exactly '---'
+                parts = _split_front_matter(content)
                 if len(parts) >= 3:
                     yaml_str = parts[1]
                     try:
