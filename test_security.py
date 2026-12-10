@@ -1599,3 +1599,34 @@ def test_metadata_with_a_traversal_record_never_writes_outside(tmp_path, monkeyp
                                 _FakeDownloadSession({url: ('a.pdf', b'PAYLOAD')}), 'C', str(course))
     assert not os.path.exists(str(outside) + '.new')
     assert outside.read_text() == 'x'
+
+
+# --- Round 3, item 3: the zip directory size bounds the entry count ---
+
+def test_zip_directory_size_bounds_entries_when_the_declared_count_lies(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 50)
+    zp = tmp_path / 'big.zip'
+    with zipfile.ZipFile(zp, 'w') as z:
+        for i in range(200):
+            z.writestr(f'f{i}', '')
+    raw = bytearray(zp.read_bytes())
+    pos = raw.rfind(b'PK\x05\x06')
+    raw[pos + 8:pos + 12] = (1).to_bytes(2, 'little') * 2  # EOCD claims one entry
+    zp.write_bytes(bytes(raw))
+    assert s._zip_declared_entries(str(zp)) == 1
+    opened = []
+    real = zipfile.ZipFile
+    monkeypatch.setattr(s.zipfile, 'ZipFile', lambda *a, **k: opened.append(a) or real(*a, **k))
+    assert s.extract_archive(str(zp)) is False
+    assert opened == [] and not (tmp_path / 'big').exists()
+
+
+def test_zip_with_a_cut_short_end_record_is_refused_not_crashed(tmp_path):
+    zp = tmp_path / 'cut.zip'
+    zp.write_bytes(b'PK\x05\x06' + b'\x00' * 6 + b'\xff\xff' + b'\x00' * 8)
+    z64 = tmp_path / 'z64.zip'
+    z64.write_bytes(b'PK\x06\x07' + b'\x00' * 4 + (0).to_bytes(8, 'little') + b'\x00' * 4
+                    + b'PK\x05\x06' + b'\x00' * 6 + b'\xff\xff' + b'\xff' * 4 + b'\xff' * 4 + b'\x00' * 6)
+    for p in (zp, z64):
+        assert s.extract_archive(str(p)) is False
+    assert s._zip_declared_entries(str(tmp_path / 'missing.zip')) is None

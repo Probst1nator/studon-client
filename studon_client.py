@@ -1490,39 +1490,70 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
     return False
 
 
-def _zip_declared_entries(path: str) -> Optional[int]:
-    """Entry count from a zip's end-of-central-directory record, before zipfile parses it.
+_ZIP_MIN_CD_ENTRY = 46  # bytes of one central-directory header without name, extra and comment
 
-    zipfile builds one ZipInfo per entry when it opens the file, so a zip64
-    archive declaring millions of entries costs memory before any limit check.
-    Reads the EOCD (and the zip64 EOCD if the count is 0xFFFF) from the last
-    64 KiB. Returns None when no record is found; zipfile then reports the error.
+
+def _zip_eocd_info(path: str) -> Optional[Tuple[int, int]]:
+    """(declared entry count, central-directory size in bytes) from a zip's end record.
+
+    Reads the EOCD (and the zip64 EOCD if a field is saturated) from the last
+    64 KiB, before zipfile parses anything. Returns None when no record is
+    found; zipfile then reports the error. Raises ValueError or struct.error
+    for a record that is cut short.
+    """
+    import struct
+    with open(path, 'rb') as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        tail_start = max(0, size - 65536 - 22)
+        fh.seek(tail_start)
+        tail = fh.read()
+        pos = tail.rfind(b'PK\x05\x06')
+        if pos < 0 or len(tail) < pos + 22:
+            return None
+        total = struct.unpack('<H', tail[pos + 10:pos + 12])[0]
+        cd_size = struct.unpack('<I', tail[pos + 12:pos + 16])[0]
+        if total != 0xFFFF and cd_size != 0xFFFFFFFF:
+            return total, cd_size
+        loc = tail.rfind(b'PK\x06\x07', 0, pos)
+        if loc < 0 or len(tail) < loc + 20:
+            return total, cd_size
+        z64_offset = struct.unpack('<Q', tail[loc + 8:loc + 16])[0]
+        fh.seek(z64_offset)
+        rec = fh.read(56)
+        if len(rec) < 56 or rec[:4] != b'PK\x06\x06':
+            return total, cd_size
+        return (struct.unpack('<Q', rec[32:40])[0], struct.unpack('<Q', rec[40:48])[0])
+
+
+def _zip_declared_entries(path: str) -> Optional[int]:
+    """Entry count from a zip's end-of-central-directory record, or None when unreadable."""
+    import struct
+    try:
+        info = _zip_eocd_info(path)
+    except (OSError, ValueError, struct.error):
+        return None
+    return None if info is None else info[0]
+
+
+def _check_zip_directory(path: str, name: str) -> None:
+    """Refuse a zip whose directory is too big, before ZipFile() opens it.
+
+    zipfile ignores the declared count and reads entries until the
+    central-directory size is used up, so the count alone can lie. Each entry
+    takes at least 46 bytes, so the size bounds the real number of entries.
+    A record that cannot be parsed counts as a refused archive.
     """
     import struct
     try:
-        with open(path, 'rb') as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            tail_start = max(0, size - 65536 - 22)
-            fh.seek(tail_start)
-            tail = fh.read()
-            pos = tail.rfind(b'PK\x05\x06')
-            if pos < 0 or len(tail) < pos + 22:
-                return None
-            total = struct.unpack('<H', tail[pos + 10:pos + 12])[0]
-            if total != 0xFFFF:
-                return total
-            loc = tail.rfind(b'PK\x06\x07', 0, pos)
-            if loc < 0 or len(tail) < loc + 20:
-                return total
-            z64_offset = struct.unpack('<Q', tail[loc + 8:loc + 16])[0]
-            fh.seek(z64_offset)
-            rec = fh.read(56)
-            if len(rec) < 56 or rec[:4] != b'PK\x06\x06':
-                return total
-            return struct.unpack('<Q', rec[32:40])[0]
-    except (OSError, struct.error):
-        return None
+        info = _zip_eocd_info(path)
+    except (ValueError, struct.error) as e:
+        raise ArchiveLimitError(f"{name}: unreadable zip directory ({e})")
+    if info is None:
+        return
+    declared, cd_size = info
+    _check_archive_limits(declared, 0, name)
+    _check_archive_limits(cd_size // _ZIP_MIN_CD_ENTRY, 0, name)
 
 
 def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
@@ -1616,9 +1647,7 @@ def extract_archive(archive_path: str) -> bool:
 
         if archive_path.endswith('.zip'):
             print(f"      📦 Extracting ZIP: {filename}")
-            declared = _zip_declared_entries(archive_path)
-            if declared is not None:
-                _check_archive_limits(declared, 0, filename)
+            _check_zip_directory(archive_path, filename)
             with zipfile.ZipFile(archive_path, 'r') as zip_ref:
                 unsafe = [n for n in zip_ref.namelist()
                           if not _is_safe_archive_member(n, extract_dir)]
