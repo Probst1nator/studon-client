@@ -1562,3 +1562,40 @@ def test_campo_pdf_name_cannot_leave_the_output_dir(tmp_path):
     assert not victim.exists() and (out / 'a.pdf').read_bytes() == b'%PDF'
     with pytest.raises(s.UnsafePathError):
         s._write_confined_bytes(str(out), str(out / '..'), b'x')
+
+
+# --- Round 3, item 2: METADATA.md records stay inside the course folder ---
+
+def test_file_record_from_dict_rejects_paths_outside_the_folder(tmp_path):
+    from pathlib import Path
+    base = Path(tmp_path)
+    for bad in ('../../x.txt', '/etc/passwd', 'a/../../x', '..', '', str(tmp_path.parent / 'x')):
+        with pytest.raises(ValueError):
+            s.FileRecord.from_dict({'filepath': bad}, base)
+    assert s.FileRecord.from_dict({'filepath': 'a/b.pdf'}, base).filepath == base / 'a' / 'b.pdf'
+    inside = str(tmp_path / 'a' / 'b.pdf')  # older records with an absolute path below the folder
+    assert s.FileRecord.from_dict({'filepath': inside}, base).filepath == base / 'a' / 'b.pdf'
+
+
+def test_metadata_with_a_traversal_record_never_writes_outside(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path / 'dl'))
+    course = tmp_path / 'dl' / 'Course'
+    course.mkdir(parents=True)
+    outside = tmp_path / 'outside_victim.txt'
+    outside.write_text('x')
+    url = 'https://www.studon.fau.de/studon/goto.php?target=file_1_download'
+    (course / 'METADATA.md').write_text(
+        "---\ncourse_title: C\nsource_url: https://www.studon.fau.de/studon/goto.php?target=crs_1\n"
+        "last_fetched: '2026-01-01T00:00:00'\nfile_history:\n- filepath: ../../outside_victim.txt\n"
+        f"  timestamp: '2026-01-01T00:00:00'\n  course_name: C\n  size_bytes: 1\n  download_url: {url}\n---\n")
+    meta = s.CourseMetadata.from_yaml_markdown(str(course / 'METADATA.md'))
+    assert meta.file_history == []
+    # a record that gets past the loader (built by hand) is still refused at the use site
+    meta.file_history.append(s.FileRecord(filepath=tmp_path / 'outside_victim.txt', timestamp=s.datetime(2026, 1, 1),
+                                          course_name='C', size_bytes=1, download_url=url))
+    monkeypatch.setattr(s.CourseMetadata, 'from_yaml_markdown', classmethod(lambda cls, p: meta))
+    n, _ = s.download_all_files('src', [{'url': url, 'path': str(course), 'name': 'a.pdf'}],
+                                _FakeDownloadSession({url: ('a.pdf', b'PAYLOAD')}), 'C', str(course))
+    assert not os.path.exists(str(outside) + '.new')
+    assert outside.read_text() == 'x'

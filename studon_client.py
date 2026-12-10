@@ -239,8 +239,23 @@ class FileRecord:
     def from_dict(cls, data: dict, base_path: Optional[Path] = None) -> 'FileRecord':
         """Load from dictionary (YAML deserialization)."""
         filepath_str = data.get('filepath', '')
-        if base_path and not Path(filepath_str).is_absolute():
-            filepath = base_path / filepath_str
+        if not isinstance(filepath_str, str) or not filepath_str.strip() or '\x00' in filepath_str:
+            raise ValueError(f"bad filepath {filepath_str!r}")
+        if base_path is not None:
+            # A recorded path stays inside the course folder: relative without
+            # '..', or absolute but already below the folder (older records).
+            try:
+                if Path(filepath_str).is_absolute():
+                    rel = os.path.relpath(os.path.normpath(filepath_str), os.path.abspath(base_path))
+                else:
+                    rel = os.path.normpath(filepath_str)
+                if rel == '.' or rel == '..' or rel.startswith('..' + os.sep) or os.path.isabs(rel):
+                    raise ValueError
+                if '..' in Path(filepath_str).parts:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"filepath {filepath_str!r} leaves the course folder") from None
+            filepath = Path(base_path) / rel
         else:
             filepath = Path(filepath_str)
 
@@ -387,7 +402,10 @@ class CourseMetadata:
                         # Parse file history from YAML
                         file_history = []
                         for record_data in yaml_data.get('file_history', []):
-                            file_history.append(FileRecord.from_dict(record_data, course_folder))
+                            try:
+                                file_history.append(FileRecord.from_dict(record_data, course_folder))
+                            except (ValueError, TypeError, AttributeError) as e:
+                                logger.warning(f"{path}: dropping file_history record: {e}")
 
                         # Parse last_fetched
                         last_fetched_str = yaml_data.get('last_fetched', '')
@@ -450,6 +468,9 @@ class CourseMetadata:
                         except ValueError:
                             timestamp_dt = datetime.now()
 
+                        if os.path.isabs(parts[1]) or '..' in Path(parts[1]).parts:
+                            logger.warning(f"{path}: dropping file_history row {parts[1]!r}")
+                            continue
                         file_history.append(FileRecord(
                             filepath=course_folder / parts[1],
                             timestamp=timestamp_dt,
