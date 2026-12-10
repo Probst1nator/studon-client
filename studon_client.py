@@ -5912,23 +5912,27 @@ def _extract_message_text(msg: "email_mod.message.Message") -> str:
         return payload.decode("utf-8", errors="replace")
 
 
+_EXC_URL_END = r"(?![\w&?#=%/\-]|\.[\w.])"   # nothing may continue the link
 _EXC_URL_RE = re.compile(
     r"https://www\.studon\.fau\.de/studon/"
-    r"(?:go/exc/\d+/\d+(?![\w/])"
-    r"|goto\.php\?target=exc_\d+(?:[&_=][A-Za-z0-9_=&%.\-]*)?)"
+    r"(?:go/exc/(?P<go>\d+/\d+)/?"
+    r"|goto\.php\?target=exc_(?P<tgt>\d+(?:_\d+)*))" + _EXC_URL_END
 )
 
 
 def _extract_studon_exc_url(text: str) -> Optional[str]:
-    """First StudOn exercise link in the email body.
+    """First StudOn exercise link in the email body, rebuilt in canonical form.
 
-    Accepts only /studon/go/exc/<digits>/<digits> and goto.php?target=exc_<digits>...,
-    never a '..', and the URL must pass the StudOn host gate.
+    Accepts only /studon/go/exc/<digits>/<digits> (optional trailing slash) and
+    goto.php?target=exc_<digits>(_<digits>)*, each with nothing after it. The
+    returned URL is built from the matched digits, never from the input string.
     """
     for m in _EXC_URL_RE.finditer(text or ""):
-        url = m.group(0)
-        if '..' in url:
-            continue
+        base = "https://www.studon.fau.de/studon/"
+        if m.group("go"):
+            url = f"{base}go/exc/{m.group('go')}"
+        else:
+            url = f"{base}goto.php?target=exc_{m.group('tgt')}"
         if _url_host_matches(url, STUDON_DOMAIN):
             return url
     return None

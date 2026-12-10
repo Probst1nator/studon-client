@@ -995,8 +995,7 @@ def test_extract_exc_url_accepts_only_exercise_forms():
     ex = s._extract_studon_exc_url
     base = 'https://www.studon.fau.de/studon/'
     assert ex(f'see {base}go/exc/123/456 now') == base + 'go/exc/123/456'
-    assert ex(f'<{base}goto.php?target=exc_123_456&client_id=StudOn>') == \
-        base + 'goto.php?target=exc_123_456&client_id=StudOn'
+    assert ex(f'<{base}goto.php?target=exc_123_456>') == base + 'goto.php?target=exc_123_456'
     assert ex(f'{base}goto.php?target=crs_123') is None
     assert ex(f'{base}go/crs/123/456') is None
     assert ex(f'{base}go/exc/12/../../usr/agreement') is None
@@ -1265,3 +1264,16 @@ def test_failed_extraction_keeps_a_folder_that_already_existed(tmp_path):
     (tmp_path / 'blatt').mkdir()  # empty, existed before
     assert s.extract_archive(str(zp)) is False
     assert (tmp_path / 'blatt').is_dir()
+
+
+def test_extract_exc_url_takes_no_query_tail_and_rebuilds_the_url():
+    ex = s._extract_studon_exc_url
+    base = 'https://www.studon.fau.de/studon/'
+    for tail in ['&target=crs_99', '&cmd=delete&baseClass=ilrepositorygui', '&client_id=StudOn',
+                 '_%2e%2e%2flogout.php', '#x', '..', '.x', '?cmd=x']:
+        assert ex(f'{base}goto.php?target=exc_1{tail}') is None, tail
+    for tail in ['?cmd=x', '/x', '.x', '/2/../../x', '#f']:
+        assert ex(f'{base}go/exc/1/2{tail}') is None, tail
+    assert ex(f'{base}go/exc/1/2/') == base + 'go/exc/1/2'
+    assert ex(f'{base}goto.php?target=exc_12.') == base + 'goto.php?target=exc_12'
+    assert ex(f'a {base}goto.php?target=exc_12_3 b') == base + 'goto.php?target=exc_12_3'
