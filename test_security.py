@@ -1022,3 +1022,66 @@ def test_download_does_not_overwrite_an_unrecorded_local_file(tmp_path, monkeypa
     assert mine.read_bytes() == b'my own notes'
     assert len(downloaded) == 1 and downloaded[0] != str(mine)
     assert open(downloaded[0], 'rb').read() == b'remote'
+
+
+# --- Size limits: downloads and archives ------------------------------------------
+
+def test_download_past_the_limit_is_stopped_and_deleted(tmp_path, monkeypatch):
+    from test_sync import _FakeDownloadSession, COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    monkeypatch.setattr(s, 'MAX_DOWNLOAD_BYTES', 100)
+    course = tmp_path / 'IML'
+    course.mkdir()
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=5'
+    files = [{'url': url, 'path': str(course), 'name': 'big', 'course_title': 'IML'}]
+    session = _FakeDownloadSession({url: ('big.bin', b'x' * 101)})
+    count, downloaded = s.download_all_files(COURSE_URL, files, session,
+                                             course_title='IML', base_path=str(course))
+    assert (count, downloaded) == (0, [])
+    assert not (course / 'big.bin').exists()
+
+
+def test_download_at_the_limit_is_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'MAX_DOWNLOAD_BYTES', 100)
+    p = tmp_path / 'f'
+    assert s._write_stream_limited(str(p), iter([b'a' * 60]), b'b' * 40) is True
+    assert p.stat().st_size == 100
+    assert s._write_stream_limited(str(p), iter([b'a' * 61]), b'b' * 40) is False
+    assert not p.exists()
+
+
+def test_size_limit_constants():
+    assert s.MAX_DOWNLOAD_BYTES == 2 * 1024 ** 3
+    assert s.MAX_ARCHIVE_UNCOMPRESSED_BYTES == 4 * 1024 ** 3
+    assert s.MAX_ARCHIVE_MEMBERS == 20000
+
+
+def test_archive_over_member_or_size_limit_is_refused_before_extracting(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 3)
+    with zipfile.ZipFile(tmp_path / 'many.zip', 'w') as z:
+        for i in range(4):
+            z.writestr(f'f{i}', 'x')
+    assert s.extract_archive(str(tmp_path / 'many.zip')) is False
+    assert not (tmp_path / 'many').exists()
+
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_MEMBERS', 20000)
+    monkeypatch.setattr(s, 'MAX_ARCHIVE_UNCOMPRESSED_BYTES', 50)
+    with zipfile.ZipFile(tmp_path / 'big.zip', 'w') as z:
+        z.writestr('a', 'x' * 100)
+    assert s.extract_archive(str(tmp_path / 'big.zip')) is False
+    assert not (tmp_path / 'big').exists()
+
+    with tarfile.open(tmp_path / 'big.tar', 'w') as t:
+        data = b'x' * 100
+        info = tarfile.TarInfo('a')
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+    assert s.extract_archive(str(tmp_path / 'big.tar')) is False
+    assert not (tmp_path / 'big' / 'a').exists()
+
+
+def test_small_archive_still_extracts(tmp_path):
+    with zipfile.ZipFile(tmp_path / 'ok.zip', 'w') as z:
+        z.writestr('a.txt', 'hello')
+    assert s.extract_archive(str(tmp_path / 'ok.zip')) is True
+    assert (tmp_path / 'ok' / 'a.txt').read_text() == 'hello'

@@ -1220,6 +1220,48 @@ def _is_safe_archive_member(member_name: str, extract_dir: str) -> bool:
     return dest == base or dest.startswith(base + os.sep)
 
 
+MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3          # a download is stopped and deleted past this
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 4 * 1024 ** 3  # an archive larger than this unpacked is refused
+MAX_ARCHIVE_MEMBERS = 20000                 # an archive with more members is refused
+
+
+class ArchiveLimitError(ValueError):
+    """An archive is too large unpacked or has too many members."""
+
+
+def _check_archive_limits(member_count: int, total_bytes: int, name: str) -> None:
+    """Refuse an archive before any member is extracted."""
+    if member_count > MAX_ARCHIVE_MEMBERS:
+        raise ArchiveLimitError(f"{name}: {member_count} members (limit {MAX_ARCHIVE_MEMBERS})")
+    if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+        raise ArchiveLimitError(
+            f"{name}: {total_bytes} bytes unpacked (limit {MAX_ARCHIVE_UNCOMPRESSED_BYTES})")
+
+
+def _write_stream_limited(path: str, chunks, head: bytes = b'') -> bool:
+    """Write *head* and *chunks* to *path*; stop and delete the file past MAX_DOWNLOAD_BYTES.
+
+    Returns True when the file is complete, False when the limit was hit.
+    """
+    written = 0
+    with open(path, 'wb') as f:
+        if head:
+            f.write(head)
+            written += len(head)
+        for chunk in chunks:
+            written += len(chunk)
+            if written > MAX_DOWNLOAD_BYTES:
+                break
+            f.write(chunk)
+        else:
+            return True
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return False
+
+
 def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
     """Extract a tar archive without escaping *extract_dir*.
 
@@ -1229,7 +1271,10 @@ def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
     and the stdlib 'data' filter is applied as a second layer when available.
     """
     safe_members = []
-    for m in tar_ref.getmembers():
+    all_members = tar_ref.getmembers()
+    _check_archive_limits(len(all_members), sum(max(m.size, 0) for m in all_members),
+                          'tar archive')
+    for m in all_members:
         if m.issym() or m.islnk():
             logger.warning(f"Archive: dropping link member {m.name!r} from tar.")
             continue
@@ -1288,6 +1333,8 @@ def extract_archive(archive_path: str) -> bool:
                                    f"escape the extraction dir, e.g. {unsafe[0]!r}")
                     print(f"      ❌ Refused unsafe ZIP {filename} (path traversal).")
                     return False
+                infos = zip_ref.infolist()
+                _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
                 zip_ref.extractall(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
@@ -1313,10 +1360,22 @@ def extract_archive(archive_path: str) -> bool:
                                    f"escape the extraction dir, e.g. {unsafe[0]!r}")
                     print(f"      ❌ Refused unsafe 7z {filename} (path traversal).")
                     return False
+                entries = archive.list()
+                _check_archive_limits(len(entries),
+                                      sum((getattr(e, 'uncompressed', 0) or 0) for e in entries),
+                                      filename)
                 archive.extractall(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
+    except ArchiveLimitError as e:
+        logger.warning(f"Refusing archive: {e}")
+        print(f"      ❌ Refused archive over the size or member limit: {e}")
+        try:
+            os.rmdir(extract_dir)  # only succeeds while empty
+        except OSError:
+            pass
+        return False
     except Exception as e:
         print(f"      ❌ Error extracting {archive_path}: {e}")
         return False
@@ -1964,9 +2023,10 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                         print(f"      ↓ {expected_name} (remote update)", end='', flush=True)
                         update_resp = session.get(file_url, stream=True, timeout=(10, 60))
                         update_resp.raise_for_status()
-                        with open(new_path, 'wb') as f:
-                            for chunk in update_resp.iter_content(chunk_size=8192):
-                                f.write(chunk)
+                        if not _write_stream_limited(new_path, update_resp.iter_content(chunk_size=8192)):
+                            print("  ✗ (over the size limit, deleted)")
+                            logger.warning(f"Download {expected_name} exceeded {MAX_DOWNLOAD_BYTES} bytes; deleted.")
+                            continue
                         print("  ✓ (saved as .new)")
                         download_count += 1
                         downloaded_files.append(new_path)
@@ -2034,10 +2094,10 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 )
             claimed_paths.setdefault(os.path.abspath(filepath), file_url)
 
-            with open(filepath, 'wb') as f:
-                f.write(head)
-                for chunk in chunks:
-                    f.write(chunk)
+            if not _write_stream_limited(filepath, chunks, head):
+                print("  ✗ (over the size limit, deleted)")
+                logger.warning(f"Download {expected_name} exceeded {MAX_DOWNLOAD_BYTES} bytes; deleted.")
+                continue
 
             print(f" → {filename}" if filename != expected_name else "  ✓")
             download_count += 1
