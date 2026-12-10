@@ -83,6 +83,7 @@ import re
 import email.utils
 import tempfile
 import shutil
+import stat as stat_mod
 import ssl
 import subprocess
 import atexit
@@ -1288,6 +1289,112 @@ def _check_archive_limits(member_count: int, total_bytes: int, name: str) -> Non
             f"{name}: {total_bytes} bytes unpacked (limit {MAX_ARCHIVE_UNCOMPRESSED_BYTES})")
 
 
+class UnsafePathError(OSError):
+    """A write target would leave its root or pass through a symlink."""
+
+
+def _confined_parts(root: str, path: str) -> List[str]:
+    """The components of *path* below *root*, or raise UnsafePathError.
+
+    Pure text check: *path* must lie below *root* once '.' and '..' are folded,
+    and may not be *root* itself unless it equals it.
+    """
+    root_abs = os.path.abspath(root)
+    path_abs = os.path.abspath(path)
+    rel = os.path.relpath(path_abs, root_abs)
+    if rel == '.':
+        return []
+    parts = rel.split(os.sep)
+    if os.path.isabs(rel) or '..' in parts:
+        raise UnsafePathError(f"{path!r} is outside {root!r}")
+    return parts
+
+
+def _check_confined(root: str, path: str, final_may_be_link: bool = False) -> str:
+    """Return *path* when it is safe to write at or below, else raise UnsafePathError.
+
+    Every existing component between *root* and *path* must be a real
+    directory: none may be a symlink (checked with lstat). The last component
+    may be a link only with *final_may_be_link*, for a file that is about to be
+    created exclusively or replaced. As a second check the real path of the
+    parent folder must lie inside the real path of *root*.
+    """
+    parts = _confined_parts(root, path)
+    cur = os.path.abspath(root)
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        last = i == len(parts) - 1
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError as e:
+            raise UnsafePathError(f"cannot inspect {cur!r}: {e}")
+        if stat_mod.S_ISLNK(st.st_mode):
+            if last and final_may_be_link:
+                break
+            raise UnsafePathError(f"{cur!r} is a symlink")
+        if not last and not stat_mod.S_ISDIR(st.st_mode):
+            raise UnsafePathError(f"{cur!r} is not a directory")
+    root_real = os.path.realpath(root)
+    parent = os.path.dirname(os.path.abspath(path)) if final_may_be_link else os.path.abspath(path)
+    parent_real = os.path.realpath(parent)
+    if parent_real != root_real and not parent_real.startswith(root_real.rstrip(os.sep) + os.sep):
+        raise UnsafePathError(f"{path!r} resolves outside {root!r}")
+    return path
+
+
+def _is_confined(root: str, path: str, final_may_be_link: bool = False) -> bool:
+    """True when _check_confined accepts *path*."""
+    try:
+        _check_confined(root, path, final_may_be_link)
+        return True
+    except UnsafePathError:
+        return False
+
+
+def _safe_makedirs(root: str, path: str) -> str:
+    """Create the folder *path* below *root*, one component at a time, never through a symlink.
+
+    Raises UnsafePathError when *path* is outside *root* or a component is a link.
+    *root* itself is trusted and created when missing.
+    """
+    parts = _confined_parts(root, path)
+    os.makedirs(root, exist_ok=True)
+    cur = os.path.abspath(root)
+    for part in parts:
+        cur = os.path.join(cur, part)
+        try:
+            os.mkdir(cur)
+        except FileExistsError:
+            pass
+        if stat_mod.S_ISLNK(os.lstat(cur).st_mode):
+            raise UnsafePathError(f"{cur!r} is a symlink")
+    return _check_confined(root, path)
+
+
+def _write_confined_bytes(root: str, path: str, data: bytes) -> None:
+    """Write *data* to *path* (replacing a file or link there) after the confinement check."""
+    _check_confined(root, path, final_may_be_link=True)
+    _write_stream_limited(path, [data], overwrite=True)
+
+
+def _remove_links_in_tree(root: str) -> int:
+    """Delete every symlink below *root* without following any; returns how many."""
+    removed = 0
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                logger.warning(f"Archive: deleted extracted symlink {full!r}.")
+                try:
+                    os.unlink(full)
+                    removed += 1
+                except OSError as e:
+                    logger.warning(f"Archive: could not delete symlink {full!r}: {e}")
+    return removed
+
+
 class BodyTooLargeError(ValueError):
     """A response body is larger than MAX_DOWNLOAD_BYTES."""
 
@@ -1503,6 +1610,7 @@ def extract_archive(archive_path: str) -> bool:
                 infos = zip_ref.infolist()
                 _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
                 zip_ref.extractall(extract_dir)
+            _remove_links_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
@@ -1510,6 +1618,7 @@ def extract_archive(archive_path: str) -> bool:
             print(f"      📦 Extracting TAR: {filename}")
             with tarfile.open(archive_path, 'r:*') as tar_ref:
                 _safe_tar_extract(tar_ref, extract_dir)
+            _remove_links_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
@@ -1533,7 +1642,17 @@ def extract_archive(archive_path: str) -> bool:
                 _check_archive_limits(len(entries),
                                       sum((getattr(e, 'uncompressed', 0) or 0) for e in entries),
                                       filename)
+                link_names = {getattr(f, 'filename', '') for f in (getattr(archive, 'files', None) or [])
+                              if getattr(f, 'is_symlink', False) or getattr(f, 'is_junction', False)
+                              or getattr(f, 'is_socket', False)}
+                if link_names:
+                    logger.warning(f"Refusing 7z {filename}: {len(link_names)} link member(s), "
+                                   f"e.g. {sorted(link_names)[0]!r}")
+                    print(f"      ❌ Refused 7z {filename} (contains symlinks).")
+                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
+                    return False
                 archive.extractall(extract_dir)
+            _remove_links_in_tree(extract_dir)
             _rename_reserved_in_tree(extract_dir)
             return True
 
@@ -1836,7 +1955,7 @@ def _interactive_for_metadata(found: List[Dict[str, str]], course_folder: str) -
     return items
 
 
-def discover_items_recursive(page_url: str, current_path: str, session: requests.Session, file_list: List[Dict[str, str]], course_title: Optional[str] = None, debug: bool = False, _visited: Optional[set] = None, interactive_list: Optional[List[Dict[str, str]]] = None, create_folders: bool = True) -> None:
+def discover_items_recursive(page_url: str, current_path: str, session: requests.Session, file_list: List[Dict[str, str]], course_title: Optional[str] = None, debug: bool = False, _visited: Optional[set] = None, interactive_list: Optional[List[Dict[str, str]]] = None, create_folders: bool = True, _root: Optional[str] = None) -> None:
     """
     Recursively scans StudOn pages, identifying files and folders.
     Supports classic ILIAS (il_ContainerListItem) and ILIAS 7+ (il-std-item, goto.php).
@@ -1845,6 +1964,8 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
     """
     if _visited is None:
         _visited = set()
+    if _root is None:
+        _root = current_path  # the course folder; every folder below is made inside it
     if page_url in _visited:
         return
     _visited.add(page_url)
@@ -1901,8 +2022,12 @@ def discover_items_recursive(page_url: str, current_path: str, session: requests
             if debug:
                 print(f"   ↳ Entering folder: {name}")
             if create_folders:  # a dry run or preview must leave the tree unchanged
-                os.makedirs(new_path, exist_ok=True)
-            discover_items_recursive(url, new_path, session, file_list, course_title, debug, _visited, interactive_list, create_folders)
+                try:
+                    _safe_makedirs(_root, new_path)
+                except UnsafePathError as e:
+                    logger.warning(f"Refusing folder {name!r}: {e}")
+                    return
+            discover_items_recursive(url, new_path, session, file_list, course_title, debug, _visited, interactive_list, create_folders, _root)
 
     NAV_TEXTS = {'home', 'back', 'up', 'zurück', 'startseite', 'zur übersicht', 'breadcrumb'}
 
@@ -2147,8 +2272,9 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
         logger.debug(f"   ({i+1}/{len(files_to_download)}) Checking: {expected_name}")
 
         try:
-            # Ensure the local directory exists
-            os.makedirs(save_path, exist_ok=True)
+            # Ensure the local directory exists, inside the course folder and
+            # without passing through a symlink
+            _safe_makedirs(metadata_folder, save_path)
 
             # Check if file already exists (before downloading)
             # Try with the expected name and also with .pdf extension if no extension
@@ -2170,6 +2296,9 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
             file_exists = False
             existing_path = None
             for candidate in filepath_candidates:
+                if not _is_confined(metadata_folder, candidate, final_may_be_link=True):
+                    logger.warning(f"Ignoring recorded path outside the course folder: {candidate!r}")
+                    continue
                 # A path another item already claimed in this run is not proof
                 # that THIS item is on disk — that is exactly the state a past
                 # filename collision left behind in METADATA.md.
@@ -2185,7 +2314,9 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 # Never overwrite — save remote version as .new so local edits are preserved.
                 if last_fetched and file_url in tracked_urls and existing_path:
                     new_path = existing_path + '.new'
-                    if not os.path.lexists(new_path) and _check_remote_modified(session, file_url, last_fetched, existing_path):
+                    if not _is_confined(metadata_folder, new_path, final_may_be_link=True):
+                        logger.warning(f"Refused remote update outside the course folder: {new_path!r}")
+                    elif not os.path.lexists(new_path) and _check_remote_modified(session, file_url, last_fetched, existing_path):
                         if not first_file_printed:
                             print()
                             first_file_printed = True
@@ -2245,6 +2376,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 filename = _restore_sec_extension(filename, head)
 
             filepath: str = os.path.join(save_path, filename)
+            _check_confined(metadata_folder, filepath, final_may_be_link=True)
             owner = claimed_paths.get(os.path.abspath(filepath))
             # A file that is on disk but that file_history does not record for this
             # item is not ours (a hand-placed file, or one of another course item
@@ -2261,6 +2393,7 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                         logger.warning(f"No free file name for {expected_name!r} in {save_path}; skipped.")
                         continue
                 filename = os.path.basename(filepath)
+                _check_confined(metadata_folder, filepath, final_may_be_link=True)
                 logger.warning(
                     f"Two StudOn items in {save_path} are both served as {collided!r}; "
                     f"saving {expected_name!r} as {filename!r} instead."
@@ -2290,6 +2423,9 @@ def download_all_files(source: str, files_to_download: List[Dict[str, str]], ses
                 logger.warning(f"Could not log file metadata: {e}")
         except requests.exceptions.RequestException as e:
             logger.error(f"   ❌ Error downloading {expected_name}: {e}")
+        except UnsafePathError as e:
+            print("  ✗ (refused: path leaves the course folder)")
+            logger.warning(f"Refused {expected_name!r} in {save_path!r}: {e}")
         except OSError as e:
             logger.error(f"   ❌ File system error for {save_path}: {e}")
 
@@ -6367,8 +6503,13 @@ def _process_feedback_queue(session: requests.Session, mark_seen: bool = True, v
             continue
 
         sheet = clean_filename(entry.get("sheet", "")) or "Feedback"
-        target_path = (feedback_root / course_name / sheet).resolve()
-        target_path.mkdir(parents=True, exist_ok=True)
+        target_path = feedback_root / course_name / sheet
+        try:
+            _safe_makedirs(str(feedback_root), str(target_path))
+        except UnsafePathError as e:
+            logger.warning(f"Feedback queue: refusing target {target_path}: {e}")
+            remaining.append(entry)
+            continue
         if verbose:
             print(f"  → {course_name} / {sheet}: {target_path}")
         logger.info(f"Feedback target: {target_path}  (from {url})")
@@ -9123,7 +9264,11 @@ def run_test_export(url: str, out_dir: Optional[str] = None) -> int:
 
     folder = _test_export_folder(summary, out_dir)
     image_dir = os.path.join(folder, 'bilder')
-    os.makedirs(image_dir, exist_ok=True)
+    try:
+        _safe_makedirs(folder, image_dir)
+    except UnsafePathError as e:
+        print(f"❌ Refusing the image folder: {e}")
+        return 1
     print(f"📝 {summary['title']}: {len(summary['questions'])} questions → {folder}")
 
     saved: Dict[str, str] = {}
@@ -9144,8 +9289,7 @@ def run_test_export(url: str, out_dir: Optional[str] = None) -> int:
                 continue
             stem, ext = os.path.splitext(os.path.basename(urlparse(key).path))
             local = f"{clean_filename(stem)[:40]}_{hashlib.sha1(key.encode()).hexdigest()[:6]}{ext.lower()}"
-            with open(os.path.join(image_dir, local), 'wb') as fh:
-                fh.write(data)
+            _write_confined_bytes(folder, os.path.join(image_dir, local), data)
             saved[key] = f'bilder/{local}'
         parsed = tp.parse_question(page, image_ref=lambda u: saved.get(tp.image_key(u), u))
         parsed.update(nr=item['nr'], answered=item['answered'], marked=item['marked'])
@@ -9276,8 +9420,11 @@ def fetch_campo_exam_documents(output_dir: Optional[str] = None, dry_run: bool =
         # Sanitize: strip path separators.
         fname = os.path.basename(fname).replace('/', '_').replace('\\', '_')
         out_path = os.path.join(output_dir, fname)
-        with open(out_path, 'wb') as fh:
-            fh.write(body)
+        try:
+            _write_confined_bytes(output_dir, out_path, body)
+        except UnsafePathError as e:
+            print(f"   ✗ [{idx}] {label}: refused file name {fname!r} ({e})")
+            continue
         saved.append(out_path)
         print(f"   ✓ [{idx}] {label}  →  {fname} ({len(body):,} B)")
 
@@ -9475,8 +9622,11 @@ def _download_enrollment_pdf(s: requests.Session, poll_url: str, download_href: 
     )
     fname = os.path.basename(fname).replace('/', '_').replace('\\', '_')
     out_path = os.path.join(output_dir, fname)
-    with open(out_path, 'wb') as fh:
-        fh.write(body)
+    try:
+        _write_confined_bytes(output_dir, out_path, body)
+    except UnsafePathError as e:
+        print(f"   ✗ [{idx}] {label}: refused file name {fname!r} ({e})")
+        return None
     print(f"   ✓ [{idx}] {label}  →  {fname} ({len(body):,} B)")
     return out_path
 

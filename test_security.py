@@ -1465,3 +1465,100 @@ def test_refused_unsafe_zip_leaves_no_empty_folder(tmp_path):
         zf.writestr("../escape.txt", "x")
     assert s.extract_archive(str(archive)) is False
     assert not (course / "evil").exists()
+
+
+# --- Round 3, item 1: archives never leave links; downloads never pass a link ---
+
+def test_7z_symlink_chain_is_refused_and_no_link_survives(tmp_path):
+    py7zr = pytest.importorskip('py7zr')
+    course = tmp_path / 'course'
+    course.mkdir()
+    src = tmp_path / 'src'
+    (src / 'sub').mkdir(parents=True)
+    os.symlink('.', str(src / 'sub' / 'w'))
+    (src / 'victim').mkdir()  # py7zr's writer wants the link target to exist
+    os.symlink('sub/w/w/../victim', str(src / 't'))
+    archive = course / 'chain.7z'
+    with py7zr.SevenZipFile(str(archive), 'w') as a:
+        a.writeall(str(src), '')
+    assert s.extract_archive(str(archive)) is False
+    assert not (course / 'chain').exists()
+
+
+def test_links_left_in_an_extracted_tree_are_deleted(tmp_path):
+    root = tmp_path / 'x'
+    (root / 'd').mkdir(parents=True)
+    (root / 'd' / 'f.txt').write_text('keep')
+    os.symlink('/nonexistent-target', str(root / 'd' / 'dangling'))
+    os.symlink('d', str(root / 'dirlink'))
+    assert s._remove_links_in_tree(str(root)) == 2
+    assert sorted(p.name for p in (root / 'd').iterdir()) == ['f.txt']
+    assert not os.path.lexists(str(root / 'dirlink'))
+
+
+def test_tar_with_symlink_members_leaves_no_link(tmp_path):
+    course = tmp_path / 'course'
+    course.mkdir()
+    tp = course / 'l.tar'
+    with tarfile.open(tp, 'w') as t:
+        info = tarfile.TarInfo('lnk')
+        info.type = tarfile.SYMTYPE
+        info.linkname = '../../victim'
+        t.addfile(info)
+        data = b'hi'
+        fi = tarfile.TarInfo('ok.txt')
+        fi.size = 2
+        t.addfile(fi, io.BytesIO(data))
+    assert s.extract_archive(str(tp)) is True
+    assert (course / 'l' / 'ok.txt').exists()
+    assert not os.path.lexists(str(course / 'l' / 'lnk'))
+
+
+def _put_session(files):
+    from test_sync import _FakeDownloadSession
+    return _FakeDownloadSession(files)
+
+
+def test_download_into_a_folder_that_is_a_symlink_is_refused(tmp_path, monkeypatch):
+    from test_sync import COURSE_URL
+    monkeypatch.setattr(s, 'DOWNLOAD_FOLDER', str(tmp_path))
+    course = tmp_path / 'Course'
+    course.mkdir()
+    victim = tmp_path / 'victim'
+    victim.mkdir()
+    os.symlink(str(victim), str(course / 'T'))
+    url = 'https://www.studon.fau.de/studon/ilias.php?cmd=sendfile&ref_id=9'
+    files = [{'url': url, 'path': str(course / 'T'), 'name': 'evil.desktop', 'course_title': 'C'}]
+    n, got = s.download_all_files(COURSE_URL, files, _put_session({url: ('evil.desktop', b'x')}),
+                                  course_title='C', base_path=str(course))
+    assert n == 0 and got == []
+    assert os.listdir(str(victim)) == []
+
+
+def test_confinement_helper_checks_every_component(tmp_path):
+    root = tmp_path / 'root'
+    (root / 'a').mkdir(parents=True)
+    out = tmp_path / 'out'
+    out.mkdir()
+    os.symlink(str(out), str(root / 'a' / 'l'))
+    assert s._is_confined(str(root), str(root / 'a' / 'f.txt'))
+    assert not s._is_confined(str(root), str(root / 'a' / 'l' / 'f.txt'))
+    assert not s._is_confined(str(root), str(root / 'a' / 'l'))
+    assert s._is_confined(str(root), str(root / 'a' / 'l'), final_may_be_link=True)
+    assert not s._is_confined(str(root), str(root / '..' / 'out' / 'f'))
+    with pytest.raises(s.UnsafePathError):
+        s._safe_makedirs(str(root), str(root / 'a' / 'l' / 'new'))
+    assert os.listdir(str(out)) == []
+    assert s._safe_makedirs(str(root), str(root / 'a' / 'b' / 'c'))
+    assert (root / 'a' / 'b' / 'c').is_dir()
+
+
+def test_campo_pdf_name_cannot_leave_the_output_dir(tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    victim = tmp_path / 'victim.pdf'
+    os.symlink(str(victim), str(out / 'a.pdf'))
+    s._write_confined_bytes(str(out), str(out / 'a.pdf'), b'%PDF')  # replaces the link itself
+    assert not victim.exists() and (out / 'a.pdf').read_bytes() == b'%PDF'
+    with pytest.raises(s.UnsafePathError):
+        s._write_confined_bytes(str(out), str(out / '..'), b'x')
