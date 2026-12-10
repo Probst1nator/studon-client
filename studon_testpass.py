@@ -12,6 +12,7 @@ Question types with their own layout: Multiple Choice, Single Choice, Kprim,
 cloze (selects and text gaps) and matching. Any other type falls back to the
 text of its answer block with the inputs written out.
 """
+import copy
 import html as _html
 import re
 from html.parser import HTMLParser
@@ -283,9 +284,12 @@ def parse_question(html: str, image_ref: Callable[[str], str] = lambda url: url)
     else:
         answers = q.find('div', class_=re.compile(r'\bilc_answers\b|\bilAssClozeTest\b'))
         if answers is None:
-            answers = q
-            if stem:
-                stem.extract()
+            # Render the answers from a copy without the stem; the HTML export
+            # below still needs the stem in q.
+            answers = copy.copy(q)
+            stem_copy = answers.find('div', class_='ilc_qtitle_Title') if stem else None
+            if stem_copy:
+                stem_copy.extract()
         body.append(_tidy(_md(answers, image_ref)))
     if after:
         body += ['', _tidy(''.join(_md(a, image_ref) for a in after))]

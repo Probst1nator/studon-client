@@ -63,6 +63,15 @@ def test_parse_cloze_falls_back_to_the_answer_block():
     assert q['kind'] == 'ClozeTest' and 'Wert' in q['markdown']
 
 
+def test_free_text_question_keeps_its_stem_in_markdown_and_html():
+    html = ('<html><body><h1 class="ilc_page_title_PageTitle">Freitext</h1>'
+            '<div class="ilc_question_TextQuestion"><div class="ilc_qtitle_Title">Erkläre den Stamm</div>'
+            '<textarea>Meine Antwort</textarea></div></body></html>')
+    q = tp.parse_question(html)
+    assert q['markdown'].count('Erkläre den Stamm') == 1
+    assert 'Erkläre den Stamm' in q['html']
+
+
 def test_parse_question_without_a_question_block_raises():
     try:
         tp.parse_question('<html><body>nothing</body></html>')
