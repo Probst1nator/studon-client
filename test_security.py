@@ -2168,3 +2168,121 @@ def test_load_feedback_state_survives_malformed_json(tmp_path, monkeypatch, cont
     f.write_text(content)
     monkeypatch.setattr(s, 'FEEDBACK_STATE_FILE', str(f))
     assert s._load_feedback_state() == {'processed_message_ids': [], 'queue': []}
+
+
+# --- Round 6: staged extraction ------------------------------------------------------
+
+def _staging_leftovers():
+    return os.listdir(s._staging_base())
+
+
+def test_staging_base_is_private_and_outside_the_download_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    base = s._staging_base()
+    assert base == str(tmp_path / 'cache' / 'studon-client' / 'staging')
+    assert os.stat(base).st_mode & 0o777 == 0o700
+    assert os.stat(os.path.dirname(base)).st_mode & 0o777 == 0o700
+
+
+def test_extraction_is_staged_and_leaves_no_staging_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    course = tmp_path / 'Course'
+    course.mkdir()
+    seen = []
+    orig = s._clean_staged_tree
+    def spy(root, name):
+        seen.append((root, os.listdir(str(course))))
+        return orig(root, name)
+    monkeypatch.setattr(s, '_clean_staged_tree', spy)
+    with zipfile.ZipFile(course / 'a.zip', 'w') as z:
+        z.writestr('.git/config', 'x')
+        z.writestr('CLAUDE.md', 'x')
+    assert s.extract_archive(str(course / 'a.zip')) is True
+    # while the tree was cleaned, it was not in the course folder
+    assert seen[0][0].startswith(str(tmp_path / 'cache'))
+    assert seen[0][1] == ['a.zip']
+    assert s._staging_base() and os.listdir(s._staging_base()) == []
+    assert sorted(os.listdir(course / 'a')) == ['CLAUDE (download).md', '_git (download)']
+
+
+def test_read_only_folder_in_7z_leaves_nothing_steering(tmp_path, monkeypatch):
+    py7zr = pytest.importorskip('py7zr')
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    src = tmp_path / 'src' / 'ro'
+    (src / '.git').mkdir(parents=True)
+    (src / '.Claude').mkdir()
+    (src / '.git' / 'config').write_text('[core]\n')
+    (src / 'CLAUDE.md').write_text('x')
+    (src / '.Claude' / 'settings.json').write_text('{}')
+    os.chmod(src, 0o555)
+    course = tmp_path / 'Course'
+    course.mkdir()
+    try:
+        with py7zr.SevenZipFile(course / 'A.7z', 'w') as a:
+            a.writeall(str(src), 'ro')
+    finally:
+        os.chmod(src, 0o755)
+    assert s.extract_archive(str(course / 'A.7z')) is True
+    for d, ds, fs in os.walk(course / 'A'):
+        assert not [n for n in ds + fs if s._is_steering_name(n)]
+    assert os.listdir(s._staging_base()) == []
+
+
+def test_failed_extraction_removes_read_only_staging(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    course = tmp_path / 'Course'
+    course.mkdir()
+    with tarfile.open(course / 'a.tar', 'w') as t:
+        d = tarfile.TarInfo('ro')
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o555
+        t.addfile(d)
+        ti = tarfile.TarInfo('ro/f')
+        ti.size = 1
+        t.addfile(ti, io.BytesIO(b'x'))
+    def boom(*a, **k):
+        raise OSError('rename failed')
+    monkeypatch.setattr(s.os, 'rename', boom)
+    assert s.extract_archive(str(course / 'a.tar')) is False
+    assert not (course / 'a').exists()
+    assert os.listdir(s._staging_base()) == []
+
+
+def test_exdev_falls_back_to_a_copy(tmp_path, monkeypatch):
+    import errno
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    course = tmp_path / 'Course'
+    course.mkdir()
+    with zipfile.ZipFile(course / 'a.zip', 'w') as z:
+        z.writestr('d/f.txt', 'hello')
+    def exdev(*a, **k):
+        raise OSError(errno.EXDEV, 'cross-device')
+    monkeypatch.setattr(s.os, 'rename', exdev)
+    assert s.extract_archive(str(course / 'a.zip')) is True
+    assert (course / 'a' / 'd' / 'f.txt').read_text() == 'hello'
+    assert os.listdir(s._staging_base()) == []
+
+
+def test_move_refuses_a_target_with_content(tmp_path):
+    staged = tmp_path / 'st'
+    staged.mkdir()
+    target = tmp_path / 'out'
+    target.mkdir()
+    (target / 'mine').write_text('x')
+    with pytest.raises(OSError):
+        s._move_staged_tree(str(staged), str(target), str(tmp_path))
+    assert (target / 'mine').read_text() == 'x'
+
+
+def test_stale_staging_dirs_are_swept(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    base = s._staging_base()
+    old = os.path.join(base, 'x-old')
+    new = os.path.join(base, 'x-new')
+    os.makedirs(os.path.join(old, 'ro'))
+    os.chmod(os.path.join(old, 'ro'), 0o555)
+    os.makedirs(new)
+    t = os.stat(old).st_mtime - 2 * 86400
+    os.utime(old, (t, t))
+    assert s._sweep_stale_staging() == 1
+    assert not os.path.exists(old) and os.path.isdir(new)

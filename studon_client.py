@@ -1810,19 +1810,192 @@ def _safe_tar_extract(tar_ref: tarfile.TarFile, extract_dir: str) -> None:
         tar_ref.extractall(extract_dir, members=safe_members)
 
 
-def _remove_failed_extract_dir(extract_dir, created_here: bool, parent_dir: str = '') -> None:
-    """Delete the folder a failed extraction created, nothing else.
+def _staging_base() -> str:
+    """The private folder archives are unpacked in: outside the download folder and any synced tree.
 
-    Only a folder that did not exist before this extraction, is a real directory
-    (not a link) and is not the archive's own folder is removed.
+    $XDG_CACHE_HOME/studon-client/staging (default ~/.cache/...), mode 0700.
     """
-    if not extract_dir or not created_here:
+    cache = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    base = os.path.join(cache, 'studon-client', 'staging')
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    for d in (os.path.dirname(base), base):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    return base
+
+
+def _make_tree_writable(root: str) -> None:
+    """chmod u+rwx on every real directory below *root* (and *root*); never follows a link."""
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        try:
+            st = os.lstat(d)
+            if not stat_mod.S_ISDIR(st.st_mode):
+                continue
+            os.chmod(d, stat_mod.S_IMODE(st.st_mode) | 0o700)
+            with os.scandir(d) as it:
+                stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
+        except OSError as e:
+            logger.warning(f"Archive: could not make {d!r} writable: {e}")
+
+
+def _remove_staging_dir(path: str) -> None:
+    """Delete a staging folder, read-only folders inside it included."""
+    if not path or os.path.islink(path):
         return
-    if os.path.islink(extract_dir) or not os.path.isdir(extract_dir):
-        return
-    if os.path.abspath(extract_dir) == os.path.abspath(parent_dir or os.sep):
-        return
-    shutil.rmtree(extract_dir, ignore_errors=True)
+    _make_tree_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+STAGING_MAX_AGE = 24 * 3600
+
+
+def _sweep_stale_staging(max_age: float = STAGING_MAX_AGE) -> int:
+    """Delete staging folders older than *max_age* seconds (left by a killed run)."""
+    removed = 0
+    try:
+        base = _staging_base()
+        entries = list(os.scandir(base))
+    except OSError:
+        return 0
+    now = time.time()
+    for e in entries:
+        try:
+            if e.is_dir(follow_symlinks=False) and now - e.stat(follow_symlinks=False).st_mtime > max_age:
+                _remove_staging_dir(e.path)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _count_tree(root: str) -> Tuple[int, int]:
+    """(entries, bytes of regular files) below *root*, without following links."""
+    count = total = 0
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        count += len(dirs) + len(files)
+        for fn in files:
+            try:
+                st = os.lstat(os.path.join(dirpath, fn))
+                if stat_mod.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return count, total
+
+
+def _clean_staged_tree(root: str, name: str) -> None:
+    """Make an unpacked tree safe, in the private staging folder, before it is moved anywhere."""
+    _make_tree_writable(root)
+    _remove_links_in_tree(root)
+    _clear_exec_bits_in_tree(root)
+    _rename_reserved_in_tree(root)
+    count, total = _count_tree(root)
+    _check_archive_limits(count, total, name)
+
+
+def _copy_tree_exclusive(src: str, dst: str) -> None:
+    """Copy *src* to the new folder *dst*: real folders and files only, never through a link.
+
+    Files are created with the exclusive writer (no overwrite, no link followed, no exec bits).
+    """
+    os.mkdir(dst)
+    for dirpath, dirs, files in os.walk(src, followlinks=False):
+        rel = os.path.relpath(dirpath, src)
+        out = dst if rel == '.' else os.path.join(dst, rel)
+        for d in dirs:
+            os.mkdir(os.path.join(out, d))
+        for fn in files:
+            sp = os.path.join(dirpath, fn)
+            if not stat_mod.S_ISREG(os.lstat(sp).st_mode):
+                continue
+            with open(sp, 'rb') as fh:
+                if not _write_stream_limited(os.path.join(out, fn), iter(lambda: fh.read(65536), b'')):
+                    raise ArchiveLimitError(f"{fn}: file over the size limit")
+
+
+def _move_staged_tree(staged: str, target: str, parent_dir: str) -> None:
+    """Move the cleaned tree *staged* to the new folder *target* in *parent_dir*.
+
+    An empty folder already at *target* is replaced; any content there raises
+    FileExistsError. Falls back to a copy when the folders are on different file systems.
+    """
+    import errno
+    _check_confined(parent_dir or '.', target)
+    if os.path.lexists(target):
+        if os.path.islink(target) or not os.path.isdir(target):
+            raise UnsafePathError(f"{target!r} is not a plain folder")
+        os.rmdir(target)  # only succeeds when empty
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(staged, 0o777 & ~umask)
+    try:
+        os.rename(staged, target)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        try:
+            _copy_tree_exclusive(staged, target)
+        except BaseException:
+            _remove_staging_dir(target)
+            raise
+
+
+def _extract_into(archive_path: str, filename: str, dest: str) -> bool:
+    """Unpack one archive into the existing folder *dest*. False means refused or unsupported."""
+    if archive_path.endswith('.zip'):
+        print(f"      📦 Extracting ZIP: {filename}")
+        _check_zip_directory(archive_path, filename)
+        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+            unsafe = [n for n in zip_ref.namelist() if not _is_safe_archive_member(n, dest)]
+            if unsafe:
+                logger.warning(f"Refusing ZIP {filename}: {len(unsafe)} member(s) "
+                               f"escape the extraction dir, e.g. {unsafe[0]!r}")
+                print(f"      ❌ Refused unsafe ZIP {filename} (path traversal).")
+                return False
+            infos = zip_ref.infolist()
+            _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
+            zip_ref.extractall(dest)
+        return True
+
+    if archive_path.endswith(('.tar', '.tar.gz', '.tar.bz2', '.tgz', '.tbz2')):
+        print(f"      📦 Extracting TAR: {filename}")
+        with tarfile.open(archive_path, 'r:*') as tar_ref:
+            _safe_tar_extract(tar_ref, dest)
+        return True
+
+    if archive_path.endswith('.7z'):
+        if py7zr is None:
+            print(f"      ⚠️ Skipping 7z file (py7zr not installed): {filename}")
+            print(f"         Install it with: pip install py7zr")
+            return False
+        print(f"      📦 Extracting 7z: {filename}")
+        with py7zr.SevenZipFile(archive_path, 'r') as archive:
+            unsafe = [n for n in (archive.getnames() or [])
+                      if not _is_safe_archive_member(n, dest)]
+            if unsafe:
+                logger.warning(f"Refusing 7z {filename}: {len(unsafe)} member(s) "
+                               f"escape the extraction dir, e.g. {unsafe[0]!r}")
+                print(f"      ❌ Refused unsafe 7z {filename} (path traversal).")
+                return False
+            entries = archive.list()
+            _check_archive_limits(len(entries),
+                                  sum((getattr(e, 'uncompressed', 0) or 0) for e in entries),
+                                  filename)
+            link_names = {getattr(f, 'filename', '') for f in (getattr(archive, 'files', None) or [])
+                          if getattr(f, 'is_symlink', False) or getattr(f, 'is_junction', False)
+                          or getattr(f, 'is_socket', False)}
+            if link_names:
+                logger.warning(f"Refusing 7z {filename}: {len(link_names)} link member(s), "
+                               f"e.g. {sorted(link_names)[0]!r}")
+                print(f"      ❌ Refused 7z {filename} (contains symlinks).")
+                return False
+            archive.extractall(dest)
+        return True
+    return False
 
 
 def extract_archive(archive_path: str) -> bool:
@@ -1830,11 +2003,13 @@ def extract_archive(archive_path: str) -> bool:
     Extracts a single archive file (.zip, .tar, .tar.gz, .tar.bz2, .7z).
     Creates a folder named after the archive file (without extension) and extracts into it.
     Returns True if extraction was successful, False otherwise.
-    A target folder created for this archive is removed again when extraction fails.
+
+    The archive is unpacked in a private staging folder outside the download folder
+    (_staging_base), cleaned there (links, exec bits, steering names, git folders,
+    limits) and only then moved to the target folder. A failure leaves nothing in
+    the course folder.
     """
-    extract_dir = None
-    parent_dir = ''
-    created_here = False
+    staging = None
     try:
         parent_dir = os.path.dirname(archive_path)
         filename = os.path.basename(archive_path)
@@ -1857,12 +2032,10 @@ def extract_archive(archive_path: str) -> bool:
             logger.warning(f"Refusing archive {filename!r}: no usable folder name.")
             return False
 
-        # Create extraction directory with archive name
         extract_dir = os.path.join(parent_dir, folder_name)
         if os.path.islink(extract_dir) or not _is_confined(parent_dir or '.', extract_dir):
             logger.warning(f"Refusing archive {filename!r}: {extract_dir!r} is a link or leaves the folder.")
             print(f"      ❌ Refused {filename}: target folder is a symlink.")
-            extract_dir = None  # nothing of ours to clean up
             return False
 
         # Check if extraction directory already has content (skip to avoid overwriting)
@@ -1870,82 +2043,26 @@ def extract_archive(archive_path: str) -> bool:
             logger.debug(f"      ⏭️  Skipped extraction (folder already exists): {filename}")
             return False  # Not an error, just already extracted
 
-        created_here = not os.path.lexists(extract_dir)
-        os.makedirs(extract_dir, exist_ok=True)
-
-        if archive_path.endswith('.zip'):
-            print(f"      📦 Extracting ZIP: {filename}")
-            _check_zip_directory(archive_path, filename)
-            with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                unsafe = [n for n in zip_ref.namelist()
-                          if not _is_safe_archive_member(n, extract_dir)]
-                if unsafe:
-                    logger.warning(f"Refusing ZIP {filename}: {len(unsafe)} member(s) "
-                                   f"escape the extraction dir, e.g. {unsafe[0]!r}")
-                    print(f"      ❌ Refused unsafe ZIP {filename} (path traversal).")
-                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
-                    return False
-                infos = zip_ref.infolist()
-                _check_archive_limits(len(infos), sum(i.file_size for i in infos), filename)
-                zip_ref.extractall(extract_dir)
-            _remove_links_in_tree(extract_dir)
-            _clear_exec_bits_in_tree(extract_dir)
-            _rename_reserved_in_tree(extract_dir)
-            return True
-
-        elif archive_path.endswith(('.tar', '.tar.gz', '.tar.bz2', '.tgz', '.tbz2')):
-            print(f"      📦 Extracting TAR: {filename}")
-            with tarfile.open(archive_path, 'r:*') as tar_ref:
-                _safe_tar_extract(tar_ref, extract_dir)
-            _remove_links_in_tree(extract_dir)
-            _clear_exec_bits_in_tree(extract_dir)
-            _rename_reserved_in_tree(extract_dir)
-            return True
-
-        elif archive_path.endswith('.7z'):
-            if py7zr is None:
-                print(f"      ⚠️ Skipping 7z file (py7zr not installed): {filename}")
-                print(f"         Install it with: pip install py7zr")
-                _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
-                return False
-            print(f"      📦 Extracting 7z: {filename}")
-            with py7zr.SevenZipFile(archive_path, 'r') as archive:
-                unsafe = [n for n in (archive.getnames() or [])
-                          if not _is_safe_archive_member(n, extract_dir)]
-                if unsafe:
-                    logger.warning(f"Refusing 7z {filename}: {len(unsafe)} member(s) "
-                                   f"escape the extraction dir, e.g. {unsafe[0]!r}")
-                    print(f"      ❌ Refused unsafe 7z {filename} (path traversal).")
-                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
-                    return False
-                entries = archive.list()
-                _check_archive_limits(len(entries),
-                                      sum((getattr(e, 'uncompressed', 0) or 0) for e in entries),
-                                      filename)
-                link_names = {getattr(f, 'filename', '') for f in (getattr(archive, 'files', None) or [])
-                              if getattr(f, 'is_symlink', False) or getattr(f, 'is_junction', False)
-                              or getattr(f, 'is_socket', False)}
-                if link_names:
-                    logger.warning(f"Refusing 7z {filename}: {len(link_names)} link member(s), "
-                                   f"e.g. {sorted(link_names)[0]!r}")
-                    print(f"      ❌ Refused 7z {filename} (contains symlinks).")
-                    _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
-                    return False
-                archive.extractall(extract_dir)
-            _remove_links_in_tree(extract_dir)
-            _clear_exec_bits_in_tree(extract_dir)
-            _rename_reserved_in_tree(extract_dir)
-            return True
+        staging = tempfile.mkdtemp(prefix='x-', dir=_staging_base())
+        staged = os.path.join(staging, 'out')
+        os.mkdir(staged, 0o700)
+        if not _extract_into(archive_path, filename, staged):
+            return False
+        _clean_staged_tree(staged, filename)
+        _move_staged_tree(staged, extract_dir, parent_dir)
+        return True
 
     except ArchiveLimitError as e:
         logger.warning(f"Refusing archive: {e}")
         print(f"      ❌ Refused archive over the size or member limit: {e}")
-        _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
         return False
     except Exception as e:
         print(f"      ❌ Error extracting {archive_path}: {e}")
-        _remove_failed_extract_dir(extract_dir, created_here, parent_dir)
         return False
+    finally:
+        if staging:
+            _remove_staging_dir(staging)
+
 
 def extract_all_archives(root_path: str) -> int:
     """
@@ -2788,6 +2905,7 @@ def process_single_url(start_url: str, session: requests.Session, base_download_
     Returns:
         Tuple of (downloaded_count, extracted_count, list_of_downloaded_filepaths)
     """
+    _sweep_stale_staging()  # leftovers of a killed extraction
     course_title = extract_course_title(start_url, session, debug=debug)
 
     # Check if extracted title is an access-denied placeholder
