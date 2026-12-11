@@ -3964,6 +3964,7 @@ Usage:  /usr/bin/python3 _studon_tray.py <status_json_path>
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -4072,6 +4073,25 @@ def _spawn(argv, **kw):
         pass
 
 
+def _open_in_session(target):
+    """xdg-open *target* through systemd-run --user, else directly.
+
+    The @reboot daemon starts this tray, so the tray runs in cron's cgroup. A
+    browser started from there opens no window; the user manager starts it in
+    the desktop session. Same path as the login popup's helper.
+    """
+    cmd = ["xdg-open", target]
+    if shutil.which("systemd-run"):
+        try:
+            if subprocess.run(["systemd-run", "--user", "--collect", "--quiet"] + cmd,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=10).returncode == 0:
+                return
+        except Exception:
+            pass
+    _spawn(cmd)
+
+
 def _last_sync_label(st):
     """'Letzter Sync: <wallclock> (<relative age>)' from the status dict."""
     human = st.get("last_sync_human")
@@ -4175,7 +4195,10 @@ class StudonTray:
                 self.ind.set_title(hover)
             except Exception:
                 pass
-        self.login_item.set_sensitive(bool(st.get("login_url")))
+        # Only a sync that waits for the login needs one: login_url stays in the
+        # file after the login, so it alone kept the item enabled when logged in.
+        self.login_item.set_sensitive(
+            state == "waiting_login" and _is_login_url(st.get("login_url")))
         can_spawn = bool(st.get("venv_python") and st.get("script_path"))
         self.gui_item.set_sensitive(can_spawn)
         self.sync_item.set_sensitive(can_spawn)
@@ -4210,7 +4233,7 @@ class StudonTray:
     def on_login(self, _w):
         url = _read_status().get("login_url")
         if url and _is_login_url(url):
-            _spawn(["xdg-open", url])
+            _open_in_session(url)
 
     def on_downloads(self, _w):
         path = _read_status().get("downloads_path")
