@@ -2605,6 +2605,13 @@ def _ref_id_from_url(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _course_ref_id(url: str) -> str:
+    """The ref_id of a course link, `ref_id=N` or `target=crs_N`, as the tracked-course
+    check reads it; '' when there is none."""
+    from studon_courses import ref_id_of
+    return ref_id_of(url) or ''
+
+
 def _disambiguate_filepath(filepath: str, item_title: str, file_url: str,
                            claimed: Dict[str, str]) -> str:
     """A free local path for a download whose filename is already taken.
@@ -4632,9 +4639,9 @@ DAILY_SYNC_HEADLESS_MAX_WAIT_SECONDS = float(
 def run_daily_sync(check_interval_seconds: int = 300) -> None:
     """
     Standalone one-shot daily pass: run until a daily sync is performed, then exit.
-    No flag starts it any more. The --lecture-sync daemon schedules the same pass
-    (_DailyPass + _job_daily); this stays as the tested reference for its login and
-    fleet-guard behaviour.
+    No flag starts it any more; only the TUI's install action still runs it once,
+    next to the daemon's own round, with the sync lock and the fleet guard between
+    them. The --lecture-sync daemon schedules the same pass (_DailyPass + _job_daily).
     Waits for StudOn login (via Firefox cookies) and performs sync once per day.
 
     In a headless/no-display context the login can never be completed (no tray,
@@ -5053,7 +5060,7 @@ def _daemon_courses() -> List[Dict[str, str]]:
                 title = cm.course_title
         except Exception:
             pass
-        courses.append({'ref_id': _ref_id_from_url(source_url) or '', 'folder': folder,
+        courses.append({'ref_id': _course_ref_id(source_url), 'folder': folder,
                         'title': title, 'path': course_folder, 'source_url': source_url})
     return courses
 
@@ -5357,7 +5364,7 @@ def _lecture_fire(core: "studon_daemon.Daemon", fire_time: datetime,
             _write_tray_status(state="idle")
     core.queue.submit('lecture',
                       course={'path': course.course_folder, 'folder': os.path.basename(course.course_folder),
-                              'title': course.course_title, 'ref_id': _ref_id_from_url(course.source_url) or ''},
+                              'title': course.course_title, 'ref_id': _course_ref_id(course.source_url)},
                       payload={'course': course, 'lecture_start': lecture_start})
 
 
@@ -11035,7 +11042,7 @@ def main() -> None:
 
     if args.url:
         if not args.dry_run and not args.download_path:
-            ref_id = _ref_id_from_url(args.url)
+            ref_id = _course_ref_id(args.url)
             if ref_id and ref_id in _tracked_ref_ids() and _forward_to_daemon(ref_id):
                 return
         session = _make_session()

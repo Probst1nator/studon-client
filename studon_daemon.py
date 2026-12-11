@@ -74,6 +74,13 @@ class ResolveError(Exception):
 
 
 _REF_ID_IN_URL = re.compile(r"[?&]ref_id=([0-9]+)")
+_TARGET_IN_URL = re.compile(r"target=(?:crs|grp)_([0-9]+)")
+
+
+def _ref_in(text: str) -> Optional[str]:
+    """The ref_id in a StudOn link, `ref_id=N` or `target=crs_N`, as studon_courses.ref_id_of."""
+    m = _REF_ID_IN_URL.search(text or "") or _TARGET_IN_URL.search(text or "")
+    return m.group(1) if m else None
 
 
 def resolve_course(query: str, courses: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -87,8 +94,7 @@ def resolve_course(query: str, courses: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not q:
         raise ResolveError("empty course reference", "not_found")
     folded = q.casefold()
-    in_url = _REF_ID_IN_URL.search(q)
-    ref = q if q.isdigit() else (in_url.group(1) if in_url else None)
+    ref = q if q.isdigit() else _ref_in(q)
 
     def names(c):
         return [c.get("folder", ""), c.get("title", "")]
@@ -510,8 +516,7 @@ def _front_matter(path: str) -> Dict[str, Any]:
 
 
 def _ref_id(url: str) -> str:
-    m = _REF_ID_IN_URL.search(url or "")
-    return m.group(1) if m else ""
+    return _ref_in(url) or ""
 
 
 def list_courses(download_folder: str) -> List[Dict[str, Any]]:

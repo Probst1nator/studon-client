@@ -49,6 +49,21 @@ def test_resolve_by_ref_id_and_by_link():
     assert D.resolve_course(link, COURSES)["ref_id"] == "300"
 
 
+def test_daemon_reads_course_links_like_the_client():
+    from studon_courses import ref_id_of
+    links = ["https://www.studon.fau.de/studon/goto.php?target=crs_5",
+             "https://www.studon.fau.de/studon/goto.php?target=grp_6",
+             "https://www.studon.fau.de/studon/ilias.php?ref_id=7&cmd=view",
+             "https://www.studon.fau.de/studon/goto.php?target=crs_8&ref_id=9",
+             "https://www.studon.fau.de/studon/goto.php?target=file_10", "", "u1"]
+    for link in links:
+        assert D._ref_id(link) == (ref_id_of(link) or "")
+    courses = [{"ref_id": D._ref_id(links[0]), "folder": "Gamma", "title": "Gamma",
+                "path": "/dl/Gamma", "source_url": links[0]}]
+    assert D.resolve_course("5", courses)["folder"] == "Gamma"
+    assert D.resolve_course(links[0], courses)["folder"] == "Gamma"
+
+
 def test_resolve_by_name_substring_and_case():
     assert D.resolve_course("nano", COURSES)["ref_id"] == "200"
     assert D.resolve_course("MATERIALSAMMLUNG", COURSES)["ref_id"] == "300"
