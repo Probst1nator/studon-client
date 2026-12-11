@@ -1422,6 +1422,54 @@ def test_login_url_gate_allows_only_studon_and_the_campo_login_entry():
     assert 'if url and _is_login_url(url):' in src
 
 
+def test_tray_login_opens_through_systemd_run_and_is_enabled_only_while_waiting():
+    src = s._STUDON_TRAY_PY
+    code = src[src.index('def _spawn('):src.index('def _last_sync_label')]
+    calls = []
+
+    class FakeSubprocess:
+        DEVNULL = subprocess.DEVNULL
+        rc = 0
+
+        @classmethod
+        def run(cls, argv, **kw):
+            calls.append(('run', argv))
+            return subprocess.CompletedProcess(argv, cls.rc)
+
+        @staticmethod
+        def Popen(argv, **kw):
+            calls.append(('popen', argv))
+
+    class FakeShutil:
+        found = '/usr/bin/systemd-run'
+
+        @classmethod
+        def which(cls, name):
+            return cls.found
+
+    ns = {'subprocess': FakeSubprocess, 'shutil': FakeShutil}
+    exec(code, ns)
+    url = 'https://www.studon.fau.de/studon/goto.php?target=crs_1'
+
+    ns['_open_in_session'](url)
+    assert calls == [('run', ['systemd-run', '--user', '--collect', '--quiet', 'xdg-open', url])]
+
+    calls.clear()
+    FakeSubprocess.rc = 1  # the user manager refused: open directly
+    ns['_open_in_session'](url)
+    assert calls[-1] == ('popen', ['xdg-open', url])
+
+    calls.clear()
+    FakeShutil.found = None  # no systemd-run at all
+    ns['_open_in_session'](url)
+    assert calls == [('popen', ['xdg-open', url])]
+
+    # a login_url left in the file after the login must not enable the item
+    assert ('self.login_item.set_sensitive(\n'
+            '            state == "waiting_login" and _is_login_url(st.get("login_url")))') in src
+    assert 'self.login_item.set_sensitive(bool(st.get("login_url")))' not in src
+
+
 def test_dry_run_debug_html_goes_to_a_temp_dir(tmp_path, monkeypatch):
     import shutil
     dl = tmp_path / 'downloads'
