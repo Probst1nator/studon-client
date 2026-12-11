@@ -1819,6 +1819,14 @@ def test_course_folder_path_keeps_a_tracked_folder_name(tmp_path):
     assert s._course_folder_path(str(tmp_path), 'Physik') == str(tmp_path / 'Physik')
 
 
+def test_download_with_a_255_byte_multibyte_name_is_written(tmp_path):
+    name = '\u3042' * 85  # 255 bytes in UTF-8, the longest name the filesystem takes
+    target = tmp_path / name
+    assert s._write_stream_limited(str(target), iter([b'data'])) is True
+    assert target.read_bytes() == b'data'
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+
+
 def test_course_link_without_ref_id_keeps_its_folder_over_runs(tmp_path):
     import ast
     tree = ast.parse(open(s.__file__, encoding='utf-8').read())

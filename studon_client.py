@@ -1662,7 +1662,9 @@ def _write_stream_limited(path: str, chunks, head: bytes = b'', overwrite: bool 
     if not overwrite and os.path.lexists(path):
         raise FileExistsError(errno.EEXIST, 'File exists', path)
     folder, base = os.path.split(path)
-    tmp = os.path.join(folder, f".{base[:100]}.part-{secrets.token_hex(8)}")
+    # NAME_MAX counts bytes: keep 100 bytes of the name, cut at a character boundary.
+    stem = base.encode('utf-8', 'surrogateescape')[:100].decode('utf-8', 'ignore') or 'download'
+    tmp = os.path.join(folder, f".{stem}.part-{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     written = 0
     complete = False
