@@ -2605,13 +2605,6 @@ def _ref_id_from_url(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def _course_ref_id(url: str) -> str:
-    """The ref_id of a course link, `ref_id=N` or `target=crs_N`, as the tracked-course
-    check reads it; '' when there is none."""
-    from studon_courses import ref_id_of
-    return ref_id_of(url) or ''
-
-
 def _disambiguate_filepath(filepath: str, item_title: str, file_url: str,
                            claimed: Dict[str, str]) -> str:
     """A free local path for a download whose filename is already taken.
@@ -5060,7 +5053,7 @@ def _daemon_courses() -> List[Dict[str, str]]:
                 title = cm.course_title
         except Exception:
             pass
-        courses.append({'ref_id': _course_ref_id(source_url), 'folder': folder,
+        courses.append({'ref_id': _course_ref_id(source_url) or '', 'folder': folder,
                         'title': title, 'path': course_folder, 'source_url': source_url})
     return courses
 
@@ -5364,7 +5357,7 @@ def _lecture_fire(core: "studon_daemon.Daemon", fire_time: datetime,
             _write_tray_status(state="idle")
     core.queue.submit('lecture',
                       course={'path': course.course_folder, 'folder': os.path.basename(course.course_folder),
-                              'title': course.course_title, 'ref_id': _course_ref_id(course.source_url)},
+                              'title': course.course_title, 'ref_id': _course_ref_id(course.source_url) or ''},
                       payload={'course': course, 'lecture_start': lecture_start})
 
 

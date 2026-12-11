@@ -1819,6 +1819,20 @@ def test_course_folder_path_keeps_a_tracked_folder_name(tmp_path):
     assert s._course_folder_path(str(tmp_path), 'Physik') == str(tmp_path / 'Physik')
 
 
+def test_course_link_without_ref_id_keeps_its_folder_over_runs(tmp_path):
+    import ast
+    tree = ast.parse(open(s.__file__, encoding='utf-8').read())
+    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_course_ref_id']
+    assert len(defs) == 1  # a second definition once shadowed it with '' for "none"
+    link = 'https://www.studon.fau.de/studon/go/crs/123'
+    assert s._course_ref_id(link) is None
+    for _ in range(3):
+        path = s._course_folder_path(str(tmp_path), 'Physik', s._course_ref_id(link))
+        assert path == str(tmp_path / 'Physik')
+        os.makedirs(path, exist_ok=True)
+        open(os.path.join(path, 'METADATA.md'), 'w').write('---\nsource_url: ' + link + '\n---\n')
+
+
 def test_process_single_url_creates_suffixed_folder_for_reserved_title(tmp_path, monkeypatch):
     dl = tmp_path / 'dl'
     dl.mkdir()
